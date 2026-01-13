@@ -51,7 +51,7 @@ class MemoryAugmentedQwen(nn.Module):
         )
 
     def forward(self, input_ids, attention_mask=None, labels=None
-    ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
+    ) -> Tuple[torch.FloatTensor, torch.FloatTensor, torch.FloatTensor]:
         """
         Causal language modeling forward pass:
          1. Obtain hidden states from the LlamaForCausalLM (without final LM head).
@@ -70,7 +70,6 @@ class MemoryAugmentedQwen(nn.Module):
 
         # Step 2: Pass through memory module
         memory_augmented, surprise = self.memory_module(hidden_states)
-        print(surprise)
         # shape: (batch, seq_len, hidden_dim)
 
         # Step 3: Optionally combine memory_augmented with original hidden_states via attention
@@ -101,5 +100,5 @@ class MemoryAugmentedQwen(nn.Module):
                 shift_labels.view(-1)
             )
 
-        return logits, loss
+        return logits, loss, surprise
 

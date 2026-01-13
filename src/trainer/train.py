@@ -30,20 +30,20 @@ from src.model.memory_augmented_qwen import MemoryAugmentedQwen
 
 @dataclass
 class TrainingConfig:
-    model_name: str = "Qwen3-4B-Instruct-2507"
+    model_name: str = "/app/weights/Qwen--Qwen3-4B-Instruct-2507"
     memory_size: int = 256
     input_dim: int = 2560
     hidden_dim: int = 2560
-    max_length: int = 1024
+    max_length: int = 10240
     batch_size: int = 1
     epochs: int = 1
     learning_rate: float = 2e-5
     weight_decay: float = 0.01
     warmup_steps: int = 500
     gradient_accumulation_steps: int = 4
-    checkpoint_dir: str = "qwen_titan_checkpoints"
-    dataset_names: List[str] = field(default_factory=lambda: ["code_search_net"])
-    logging_dir: str = "qwen_titan_logs"
+    checkpoint_dir: str = "/app/memLLM/weights/qwen_titan_checkpoints"
+    dataset_names: List[str] = field(default_factory=lambda: ["Multi-Doc-QA-Chinese"])
+    logging_dir: str = "/app/memLLM/qwen_titan_logs"
     seed: int = 42
     save_steps: int = 500
     eval_steps: int = 500
@@ -90,7 +90,7 @@ def load_and_preprocess_data(tokenizer, config: TrainingConfig):
         try:
             # Load streaming if possible for large datasets, but here we keep it simple as requested
             # Use 'train' split by default
-            ds = load_dataset(ds_name, 'python', split="train")
+            ds = load_dataset(ds_name, 'old', split="train")
             print(f"Loaded {ds_name}: {len(ds)} examples")
             loaded_datasets.append(ds)
         except Exception as e:
@@ -108,9 +108,9 @@ def load_and_preprocess_data(tokenizer, config: TrainingConfig):
     val_ds = split_dataset["test"]
 
     def tokenize_function(examples):
-        text_column = "func_code_string" if "func_code_string" in examples else "text"
+        flat_example = [e["content"] for data_list in examples["positive_doc"] + examples["negative_doc"] for e in data_list]
         return tokenizer(
-            examples[text_column],
+            flat_example,
             truncation=True,
             max_length=config.max_length,
             # No padding here! We pad dynamically in the collator
@@ -251,19 +251,12 @@ def train_model():
                 # Forward pass
                 # Note: DataCollatorForLanguageModeling creates 'labels' automatically which are same as input_ids
                 # But MemoryAugmentedQwen expects 'labels' argument to compute loss internally
-                outputs = model(
+                logits, loss, surprise = model(
                     input_ids=batch["input_ids"],
                     attention_mask=batch["attention_mask"],
                     labels=batch["labels"]
                 )
-
-                # MemoryAugmentedQwen returns (logits, loss)
-                # Ensure we handle the return values correctly
-                if isinstance(outputs, tuple):
-                    loss = outputs[1]
-                else:
-                    # Fallback if signature changes
-                    loss = outputs.loss
+                # MemoryAugmentedQwen returns (logits, loss, surprise)
 
                 accelerator.backward(loss)
 
@@ -275,6 +268,15 @@ def train_model():
                 global_step += 1
 
                 # Logging
+                log_metrics = {"train_loss": loss.item(), "lr": lr_scheduler.get_last_lr()[0]}
+                if surprise is not None:
+                    if isinstance(surprise, torch.Tensor):
+                        log_metrics["surprise"] = surprise.mean().item()
+                    else:
+                        log_metrics["surprise"] = surprise
+                
+                accelerator.log(log_metrics, step=global_step)
+
                 if global_step % 10 == 0:
                     accelerator.log({"train_loss": loss.item(), "lr": lr_scheduler.get_last_lr()[0]}, step=global_step)
                     progress_bar.set_postfix({"loss": f"{loss.item():.4f}"})
