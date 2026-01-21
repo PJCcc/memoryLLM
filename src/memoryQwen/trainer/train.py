@@ -30,7 +30,7 @@ from src.model.memory_augmented_qwen import MemoryAugmentedQwen
 
 @dataclass
 class TrainingConfig:
-    model_name: str = "/app/weights/Qwen--Qwen3-4B-Instruct-2507"
+    model_name: str = "/app/weights/Qwen3-4B-Instruct-2507"
     memory_size: int = 256
     input_dim: int = 2560
     hidden_dim: int = 2560
@@ -41,9 +41,9 @@ class TrainingConfig:
     weight_decay: float = 0.01
     warmup_steps: int = 500
     gradient_accumulation_steps: int = 4
-    checkpoint_dir: str = "/app/memLLM/weights/qwen_titan_checkpoints"
-    dataset_names: List[str] = field(default_factory=lambda: ["Multi-Doc-QA-Chinese"])
-    logging_dir: str = "/app/memLLM/qwen_titan_logs"
+    checkpoint_dir: str = "/app/memoryLLM/weights/qwen_titan_checkpoints"
+    dataset_names: List[str] = field(default_factory=lambda: ["/app/train_data/Multi-Doc-QA-Chinese"])
+    logging_dir: str = "/app/memoryLLM/qwen_titan_logs"
     seed: int = 42
     save_steps: int = 500
     eval_steps: int = 500
