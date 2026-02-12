@@ -6,70 +6,206 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .utils import compute_surprise_cosine, log_histogram
 
-
-class NeuralMemory(nn.Module):
+# Long Term Memory Layer
+class LongTermMemory(nn.Module):
     """
-    A custom memory module that maintains a persistent buffer (`self.memory`)
-    and attempts to incorporate it into the forward pass of the LLM.
+    Implements a simple long-term memory layer that retains learned information.
 
-    This is a *demo* approach and may not be fully differentiable
-    if we perform in-place or no_grad() updates. For large-scale usage,
-    a more sophisticated method is recommended.
+    Parameters:
+        units (int): Number of units in the layer.
+        activation (nn.Module): Activation function to use (default: SiLU).
     """
 
-    def __init__(self, memory_size, input_dim, hidden_dim):
-        super(NeuralMemory, self).__init__()
-        # We'll store memory as a non-parameter buffer. If you want it to be trainable,
-        # consider nn.Parameter, but be mindful of in-place ops.
-        self.register_buffer("memory", torch.zeros(memory_size, hidden_dim))
+    def __init__(self, units, activation=None):
+        super(LongTermMemory, self).__init__()
+        self.units = units
+        self.activation = activation if activation is not None else nn.SiLU()
 
-        # Learnable projections for converting from the model's hidden states
-        # into the memory space, and back out.
-        self.input_proj = nn.Linear(input_dim, hidden_dim)
-        self.output_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.fc1 = nn.Linear(units, units)
+        self.fc2 = nn.Linear(units, units * 2)
+        self.fc3 = nn.Linear(units * 2, units)
 
-    def forward(self, hidden_states):
+        # Test time Trainable memory state
+        self.memory_state = nn.Parameter(torch.empty(1, units))
+        nn.init.xavier_uniform_(self.memory_state)
+
+    def __call__(self, inputs):
         """
-        Args:
-            hidden_states: (batch, seq_len, hidden_dim) from the LLM.
+        Forward pass of the Long-Term Memory layer.
+
+        Parameters:
+            inputs (Tensor): Input tensor.
 
         Returns:
-            A memory-augmented representation, also shape (batch, seq_len, hidden_dim).
+            Tensor: Processed output incorporating memory state.
         """
-        # Project the hidden states into memory space
-        # shape: (batch, seq_len, hidden_dim)
-        x_proj = self.input_proj(hidden_states)
+        x = self.fc1(inputs)
+        x = self.activation(x)
 
-        # We'll compute a simple 'surprise' measure w.r.t. our persistent memory
-        # memory: (memory_size, hidden_dim)
-        # We expand memory to match the batch+seq dims for a quick L2 measure
-        mem_expanded = self.memory.unsqueeze(0).unsqueeze(0)
-        # shape: (1, 1, memory_size, hidden_dim)
-        mem_expanded = mem_expanded.expand(
-            x_proj.size(0), x_proj.size(1), self.memory.size(0), self.memory.size(1)
-        )
-        x_expanded = x_proj.unsqueeze(2).expand_as(mem_expanded)
-        # shape: (batch, seq_len, memory_size, hidden_dim)
+        x = self.fc2(x)
+        x = self.activation(x)
 
-        # L2 norm difference along hidden_dim => (batch, seq_len, memory_size)
-        difference = (x_expanded - mem_expanded).pow(2).sum(-1).sqrt()
+        x = self.fc3(x)
+        x = self.activation(x)
 
-        # 'surprise' is the average difference across memory slots
-        # shape: (batch, seq_len, 1)
-        surprise = difference.mean(dim=-1, keepdim=True)
+        x = x * self.memory_state  # Element-wise multiplication with memory state
 
-        # In this simplistic approach, we update memory outside gradient flow
-        # by taking a running average with the mean of x_proj.
+        return x
+
+
+# Complete Memory Implementation
+class NeuralMemory(nn.Module):
+    """
+    Implements a memory mechanism combining a long-term memory layer with persistent memory.
+
+    Parameters:
+        embedding_dim (int): Dimensionality of embeddings.
+        activation (nn.Module): Activation function to use (default: SiLU).
+    """
+
+    def __init__(self, embedding_dim, activation=None, lr_alpha=0.1, forgetting_factor=0.01):
+        super(NeuralMemory, self).__init__()
+        self.embedding_dim = embedding_dim
+        # self.sequence_length = sequence_length
+        self.activation = activation if activation is not None else nn.SiLU()
+
+        # Query transformation layer
+        self.LMWq = nn.Linear(embedding_dim, embedding_dim, bias=False)
+
+        # Long-term memory module
+        self.LM = LongTermMemory(embedding_dim, activation=self.activation)
+
+        # Persistent memory layer
+        # self.persistent_memory = nn.Linear(embedding_dim, embedding_dim)
+
+        # 动量张量，用于累加“过去惊喜”
+        # 这里只演示一个简单的张量，实际中可对每层参数都加动量
+        self.momentum_buffer = None
+        # 用于存储可学习的“数据依赖”学习率或门控，这里做简单演示
+        self.lr_alpha = lr_alpha  # 学习率
+        self.forgetting_factor = forgetting_factor
+
+    def forward(self, inputs):
+        """
+        Forward pass through the Memory module.
+
+        Parameters:
+            inputs (Tensor): Input tensor.
+
+        Returns:
+            Tensor: Concatenated output of transformed inputs, long-term memory, and persistent memory.
+        """
+        # Apply query transformation
+        x = self.LMWq(inputs)
+        x = self.activation(x)
+
+        # Pass through long-term memory layer
+        x = self.LM(x)
+
+        # Persistent memory
+        # persistent_mem = self.persistent_memory(inputs)
+
+        # Concatenate input, long-term memory output, and persistent memory along the last axis
+        return torch.cat([inputs, x], dim=-1)
+
+    def update_memory(self, x, target=None):
+        """
+        训练阶段：给定当前输入 x (以及可选的 target)，计算惊喜度量并更新权重。
+        这里只做一次简单的前向+后向流程示例，会用到 self.forgetting_factor 做权重衰减。
+        """
+        # 让模型对 x 做一个简单预测，然后与 target 做个损失 (如 MSE)
+        # 这里演示: target 与 x 的维度相同
+        if target is None:
+            target = torch.zeros_like(x)
+
+        # 1. forward
+        pred = self.forward(x)
+        loss = F.mse_loss(pred, target)
+
+        # 2. 计算梯度 (momentary surprise)
+        grads = torch.autograd.grad(loss, self.parameters(), retain_graph=True, create_graph=False)
+
+        # 3. 如果还没有 momentum_buffer，就初始化
+        if self.momentum_buffer is None:
+            self.momentum_buffer = [torch.zeros_like(p) for p in self.parameters()]
+
+        # 4. 更新动量 (past surprise + momentary surprise)
         with torch.no_grad():
-            x_mean = x_proj.mean(dim=(0, 1))  # shape: (hidden_dim,)
-            self.memory.data = 0.9 * self.memory.data + 0.1 * x_mean
+            for (param, g, m_buf) in zip(self.parameters(), grads, self.momentum_buffer):
+                # 更新动量
+                m_buf.mul_(0.9).add_(g)  # 0.9 是一个动量超参，用于演示
 
-        # Integrate 'surprise' into x_proj to produce an output
-        out = x_proj + surprise
-        out = self.output_proj(out)
-        return out, surprise
+            # 5. 使用 (动量) 更新参数 + 遗忘机制
+            for param, m_buf in zip(self.parameters(), self.momentum_buffer):
+                # 遗忘机制：相当于 weight decay
+                param.data.mul_(1 - self.forgetting_factor)
+                # 加上基于动量的更新
+                param.data.add_(-self.lr_alpha, m_buf)
+
+        return loss.item()
+
+# class NeuralMemory(nn.Module):
+#     """
+#     A custom memory module that maintains a persistent buffer (`self.memory`)
+#     and attempts to incorporate it into the forward pass of the LLM.
+#
+#     This is a *demo* approach and may not be fully differentiable
+#     if we perform in-place or no_grad() updates. For large-scale usage,
+#     a more sophisticated method is recommended.
+#     """
+#
+#     def __init__(self, memory_size, input_dim, hidden_dim):
+#         super(NeuralMemory, self).__init__()
+#         # We'll store memory as a non-parameter buffer. If you want it to be trainable,
+#         # consider nn.Parameter, but be mindful of in-place ops.
+#         self.register_buffer("memory", torch.zeros(memory_size, hidden_dim))
+#
+#         # Learnable projections for converting from the model's hidden states
+#         # into the memory space, and back out.
+#         self.input_proj = nn.Linear(input_dim, hidden_dim)
+#         self.output_proj = nn.Linear(hidden_dim, hidden_dim)
+#
+#     def forward(self, hidden_states):
+#         """
+#         Args:
+#             hidden_states: (batch, seq_len, hidden_dim) from the LLM.
+#
+#         Returns:
+#             A memory-augmented representation, also shape (batch, seq_len, hidden_dim).
+#         """
+#         # Project the hidden states into memory space
+#         # shape: (batch, seq_len, hidden_dim)
+#         x_proj = self.input_proj(hidden_states)
+#
+#         # We'll compute a simple 'surprise' measure w.r.t. our persistent memory
+#         # memory: (memory_size, hidden_dim)
+#         # We expand memory to match the batch+seq dims for a quick L2 measure
+#         mem_expanded = self.memory.unsqueeze(0).unsqueeze(0)
+#         # shape: (1, 1, memory_size, hidden_dim)
+#         mem_expanded = mem_expanded.expand(
+#             x_proj.size(0), x_proj.size(1), self.memory.size(0), self.memory.size(1)
+#         )
+#         x_expanded = x_proj.unsqueeze(2).expand_as(mem_expanded)
+#         # shape: (batch, seq_len, memory_size, hidden_dim)
+#
+#         # L2 norm difference along hidden_dim => (batch, seq_len, memory_size)
+#         difference = (x_expanded - mem_expanded).pow(2).sum(-1).sqrt()
+#
+#         # 'surprise' is the average difference across memory slots
+#         # shape: (batch, seq_len, 1)
+#         surprise = difference.mean(dim=-1, keepdim=True)
+#
+#         # In this simplistic approach, we update memory outside gradient flow
+#         # by taking a running average with the mean of x_proj.
+#         with torch.no_grad():
+#             x_mean = x_proj.mean(dim=(0, 1))  # shape: (hidden_dim,)
+#             self.memory.data = 0.9 * self.memory.data + 0.1 * x_mean
+#
+#         # Integrate 'surprise' into x_proj to produce an output
+#         out = x_proj + surprise
+#         out = self.output_proj(out)
+#         return out, surprise
 
 
 # class NeuralMemory(nn.Module):
