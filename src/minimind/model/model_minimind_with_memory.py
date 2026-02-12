@@ -390,6 +390,15 @@ class MiniMindModel(nn.Module):
         self.vocab_size, self.num_hidden_layers = config.vocab_size, config.num_hidden_layers
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.dropout = nn.Dropout(config.dropout)
+        self.memory = NeuralMemory(config.hidden_size)
+        # This extra attention block is optional.
+        # If you want to combine the memory output with the original hidden states,
+        # you can add a MultiHeadAttention or cross-attention layer.
+        self.mha = nn.MultiheadAttention(
+            embed_dim=self.config.hidden_size,
+            num_heads=8,
+            batch_first=True
+        )
         self.layers = nn.ModuleList([MiniMindBlock(l, config) for l in range(self.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -410,17 +419,23 @@ class MiniMindModel(nn.Module):
         past_key_values = past_key_values or [None] * len(self.layers)
         start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
 
-        hidden_states = self.dropout(self.embed_tokens(input_ids))
+        embeds = self.embed_tokens(input_ids)
+        hidden_states = self.dropout(embeds)
 
         position_embeddings = (
             self.freqs_cos[start_pos:start_pos + seq_length],
             self.freqs_sin[start_pos:start_pos + seq_length]
         )
 
+        # Memory augmentation
+        memory_output = self.memory.forward(hidden_states)
+        # Multi-head self-attention
+        mem_attn_output = self.mha(memory_output, memory_output, memory_output, attention_mask)
+
         presents = []
         for layer_idx, (layer, past_key_value) in enumerate(zip(self.layers, past_key_values)):
             hidden_states, present = layer(
-                hidden_states,
+                mem_attn_output,
                 position_embeddings,
                 past_key_value=past_key_value,
                 use_cache=use_cache,
@@ -433,6 +448,13 @@ class MiniMindModel(nn.Module):
         aux_loss = sum([l.mlp.aux_loss for l in self.layers if isinstance(l.mlp, MOEFeedForward)], hidden_states.new_zeros(1).squeeze())
         return hidden_states, presents, aux_loss
 
+    def update_memory(self, input_ids, target):
+
+        embeds = self.embed_tokens(input_ids)
+        hidden_states = self.dropout(embeds)
+
+        return self.memory.update_memory(hidden_states, target)
+
 
 class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = MiniMindConfig
@@ -443,17 +465,6 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         self.model = MiniMindModel(self.config)
         self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
         self.model.embed_tokens.weight = self.lm_head.weight
-
-        self.memory_module = NeuralMemory(self.config.memory_size, self.config.hidden_size, self.config.hidden_size)
-
-        # This extra attention block is optional.
-        # If you want to combine the memory output with the original hidden states,
-        # you can add a MultiHeadAttention or cross-attention layer.
-        self.memory_attention = nn.MultiheadAttention(
-            embed_dim=self.config.hidden_size,
-            num_heads=8,
-            batch_first=True
-        )
 
     def forward(self,
                 input_ids: Optional[torch.Tensor] = None,
@@ -470,34 +481,17 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
             use_cache=use_cache,
             **args
         )
-
-        # Step 2: Pass through memory module
-        memory_augmented, surprise = self.memory_module(hidden_states)
-        # shape: (batch, seq_len, hidden_dim)
-
-        # Step 3: Optionally combine memory_augmented with original hidden_states via attention
-        combined_output, _ = self.memory_attention(
-            query=hidden_states,
-            key=memory_augmented,
-            value=memory_augmented,
-            need_weights=False,
-        )
-        # shape: (batch, seq_len, hidden_dim)
-
-        # Step 4: Pass combined output through Qwen's final language modeling head
-        # Qwen3ForCausalLM expects to handle final logits by using
-        # self.qwen_model.lm_head(...) on the final hidden states.
-        # We'll do that ourselves to keep it explicit:
-
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        logits = self.lm_head(combined_output[:, slice_indices, :])
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
 
         loss = None
         if labels is not None:
             shift_logits = logits[..., :-1, :].contiguous()
             shift_labels = labels[..., 1:].contiguous()
-            loss = F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1), ignore_index=-100)
+            loss = F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1),
+                                   ignore_index=-100)
 
-        output = CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
+        output = CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=past_key_values,
+                                        hidden_states=hidden_states)
         output.aux_loss = aux_loss
         return output
