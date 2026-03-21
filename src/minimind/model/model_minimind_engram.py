@@ -4,6 +4,11 @@
 
 from transformers import PretrainedConfig
 
+import sys, os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
+from memory.engram import Engram, EngramConfig, BackBoneConfig
+
 
 class MiniMindConfig(PretrainedConfig):
     model_type = "minimind"
@@ -25,10 +30,6 @@ class MiniMindConfig(PretrainedConfig):
             rope_theta: int = 1000000.0,
             inference_rope_scaling: bool = False,
             flash_attn: bool = True,
-            ####################################################
-            # Here are the specific configurations of Memory
-            ####################################################
-            memory_size: int = 256,
             ####################################################
             # Here are the specific configurations of MOE
             # When use_moe is false, the following is invalid
@@ -69,10 +70,6 @@ class MiniMindConfig(PretrainedConfig):
         } if self.inference_rope_scaling else None
         self.flash_attn = flash_attn
         ####################################################
-        # Here are the specific configurations of Memory
-        ####################################################
-        self.memory_size = memory_size
-        ####################################################
         # Here are the specific configurations of MOE
         # When use_moe is false, the following is invalid
         ####################################################
@@ -97,10 +94,8 @@ import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 from typing import Optional, Tuple, List, Union
-from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
+from transformers import PreTrainedModel, GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
-
-from src.minimind.memory.neural_memory import NeuralMemory
 
 
 class RMSNorm(torch.nn.Module):
@@ -142,8 +137,10 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     def rotate_half(x):
         return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
 
-    q_embed = (q * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q) * sin.unsqueeze(unsqueeze_dim))
-    k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(k) * sin.unsqueeze(unsqueeze_dim))
+    cos = cos.unsqueeze(unsqueeze_dim).type_as(q)
+    sin = sin.unsqueeze(unsqueeze_dim).type_as(q)
+    q_embed = (q * cos) + (rotate_half(q) * sin)
+    k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
 
 
@@ -384,21 +381,15 @@ class MiniMindBlock(nn.Module):
 
 
 class MiniMindModel(nn.Module):
-    def __init__(self, config: MiniMindConfig):
+    def __init__(self, config: MiniMindConfig, engram_cfg: EngramConfig):
         super().__init__()
         self.config = config
+        self.engram_cfg = engram_cfg
+        self.engram_backbone_config = BackBoneConfig(vocab_size=self.config.vocab_size, hidden_size=self.config.hidden_size, hc_mult=1)
+
         self.vocab_size, self.num_hidden_layers = config.vocab_size, config.num_hidden_layers
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.dropout = nn.Dropout(config.dropout)
-        self.memory = NeuralMemory(config.hidden_size)
-        # This extra attention block is optional.
-        # If you want to combine the memory output with the original hidden states,
-        # you can add a MultiHeadAttention or cross-attention layer.
-        self.mha = nn.MultiheadAttention(
-            embed_dim=self.config.hidden_size,
-            num_heads=8,
-            batch_first=True
-        )
         self.layers = nn.ModuleList([MiniMindBlock(l, config) for l in range(self.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -407,6 +398,20 @@ class MiniMindModel(nn.Module):
                                                     rope_scaling=config.rope_scaling)
         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
+
+        self.engram_layers = nn.ModuleDict()
+
+        self.engram_cfg.tokenizer_name_or_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'model'))
+        self.engram_cfg.n_embed_per_ngram = self.config.hidden_size
+        self.engram_cfg.engram_vocab_size = [self.config.vocab_size*5, self.config.vocab_size*5]
+        self.engram_cfg.layer_ids = [1, self.config.num_hidden_layers]
+        for layer_idx in self.engram_cfg.layer_ids:
+            self.engram_layers[str(layer_idx)] = Engram(
+                layer_id=layer_idx,
+                config=self.engram_cfg,
+                backbone_config=self.engram_backbone_config,
+            )
+
 
     def forward(self,
                 input_ids: Optional[torch.Tensor] = None,
@@ -419,23 +424,20 @@ class MiniMindModel(nn.Module):
         past_key_values = past_key_values or [None] * len(self.layers)
         start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
 
-        embeds = self.embed_tokens(input_ids)
-        hidden_states = self.dropout(embeds)
+        hidden_states = self.dropout(self.embed_tokens(input_ids))
 
         position_embeddings = (
             self.freqs_cos[start_pos:start_pos + seq_length],
             self.freqs_sin[start_pos:start_pos + seq_length]
         )
 
-        # Memory augmentation
-        memory_output = self.memory.forward(hidden_states)
-        # Multi-head self-attention
-        mem_attn_output = self.mha(memory_output, memory_output, memory_output, attention_mask)
-
         presents = []
         for layer_idx, (layer, past_key_value) in enumerate(zip(self.layers, past_key_values)):
+            if layer_idx in self.engram_cfg.layer_ids:
+                engram_out = self.engram_layers[str(layer_idx)](hidden_states.unsqueeze(2), input_ids)
+                hidden_states = hidden_states + engram_out.squeeze(2)
             hidden_states, present = layer(
-                mem_attn_output,
+                hidden_states,
                 position_embeddings,
                 past_key_value=past_key_value,
                 use_cache=use_cache,
@@ -448,13 +450,6 @@ class MiniMindModel(nn.Module):
         aux_loss = sum([l.mlp.aux_loss for l in self.layers if isinstance(l.mlp, MOEFeedForward)], hidden_states.new_zeros(1).squeeze())
         return hidden_states, presents, aux_loss
 
-    def update_memory(self, input_ids, target):
-
-        embeds = self.embed_tokens(input_ids)
-        hidden_states = self.dropout(embeds)
-
-        return self.memory.update_memory(hidden_states, target)
-
 
 class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = MiniMindConfig
@@ -462,7 +457,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     def __init__(self, config: MiniMindConfig = None):
         self.config = config or MiniMindConfig()
         super().__init__(self.config)
-        self.model = MiniMindModel(self.config)
+        self.model = MiniMindModel(self.config, EngramConfig())
         self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
         self.model.embed_tokens.weight = self.lm_head.weight
 
@@ -488,10 +483,8 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         if labels is not None:
             shift_logits = logits[..., :-1, :].contiguous()
             shift_labels = labels[..., 1:].contiguous()
-            loss = F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1),
-                                   ignore_index=-100)
+            loss = F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1), ignore_index=-100)
 
-        output = CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=past_key_values,
-                                        hidden_states=hidden_states)
+        output = CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
         output.aux_loss = aux_loss
         return output

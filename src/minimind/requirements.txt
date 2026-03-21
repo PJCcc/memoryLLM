@@ -10,12 +10,12 @@ ngrok==1.4.0
 nltk==3.8
 numpy==1.26.4
 openai==1.59.6
-peft==0.7.1
+peft
 psutil==5.9.8
 pydantic==2.11.5
 rich==13.7.1
 scikit_learn==1.5.1
-sentence_transformers==2.3.1
+sentence_transformers
 simhash==2.1.2
 tiktoken==0.10.0
 transformers==4.57.1
@@ -27,5 +27,5 @@ wandb==0.18.3
 streamlit==1.50.0
 einops==0.8.1
 swanlab==0.6.8
-torch==2.6.0
-torchvision==0.21.0
+torch==2.9.0
+torchvision

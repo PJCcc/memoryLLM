@@ -13,28 +13,12 @@ from contextlib import nullcontext
 from torch import optim, nn
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
-from model.model_minimind_with_memory import MiniMindConfig
+from model.model_minimind_engram import MiniMindConfig
 from dataset.lm_dataset import SFTDataset
 from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler
 
 warnings.filterwarnings('ignore')
 
-
-def train_memory(memory, alpha, theta):
-    """
-    Custom memory update function using a modified gradient descent approach.
-
-    Parameters:
-        memory (nn.Module): Memory module containing trainable variables.
-        alpha (float): Weight decay parameter controlling past memory retention.
-        theta (float): Suprise rate parameter for memory updates.
-    """
-    with torch.no_grad():
-        for param in memory.parameters():
-            if param.grad is not None:
-                # update = (1 - alpha) * var - theta * grad
-                # In-place update: var = var * (1 - alpha) - theta * grad
-                param.data.mul_(1 - alpha).sub_(param.grad, alpha=theta)
 
 def train_epoch(epoch, loader, iters, start_step=0, wandb=None, alpha=0.5,theta=0.5):
     start_time = time.time()
@@ -57,9 +41,9 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None, alpha=0.5,theta=
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
             scaler.step(optimizer)
-            scaler.update()
+            # model.update_memory()
 
-            model.update_memory(input_ids, target=labels)
+            scaler.update()
 
             optimizer.zero_grad(set_to_none=True)
 
@@ -81,7 +65,10 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None, alpha=0.5,theta=
             raw_model = model.module if isinstance(model, DistributedDataParallel) else model
             raw_model = getattr(raw_model, '_orig_mod', raw_model)
             state_dict = raw_model.state_dict()
-            torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
+            torch.save({
+                k: (v.half().cpu() if torch.is_floating_point(v) else v.cpu())
+                for k, v in state_dict.items()
+            }, ckp)
             lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer, 
                          epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints', scaler=scaler)
             model.train()
@@ -94,9 +81,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="MiniMind Full SFT")
     parser.add_argument("--save_dir", type=str, default="../out", help="模型保存目录")
     parser.add_argument('--save_weight', default='full_sft', type=str, help="保存权重的前缀名")
-    parser.add_argument("--epochs", type=int, default=2, help="训练轮数")
+    parser.add_argument("--epochs", type=int, default=12, help="训练轮数")
     parser.add_argument("--batch_size", type=int, default=16, help="batch size")
-    parser.add_argument("--learning_rate", type=float, default=1e-6, help="初始学习率")
+    parser.add_argument("--learning_rate", type=float, default=5e-6, help="初始学习率")
     parser.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu", help="训练设备")
     parser.add_argument("--dtype", type=str, default="bfloat16", help="混合精度类型")
     parser.add_argument("--num_workers", type=int, default=8, help="数据加载线程数")
@@ -110,9 +97,9 @@ if __name__ == "__main__":
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
     parser.add_argument("--data_path", type=str, default="../dataset/sft_mini_512.jsonl", help="训练数据路径")
     parser.add_argument('--from_weight', default='pretrain', type=str, help="基于哪个权重训练，为none则不基于任何权重训练")
-    parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="是否自动检测&续训（0=否，1=是）")
-    parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
-    parser.add_argument("--wandb_project", type=str, default="MiniMind-Full-SFT", help="wandb项目名")
+    parser.add_argument('--from_resume', default=1, type=int, choices=[0, 1], help="是否自动检测&续训（0=否，1=是）")
+    parser.add_argument("--use_wandb", action="store_true", default=True, help="是否使用wandb")
+    parser.add_argument("--wandb_project", type=str, default="memoryLLM-SFT-512", help="wandb项目名")
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="是否使用torch.compile加速（0=否，1=是）")
     args = parser.parse_args()
 
@@ -137,7 +124,7 @@ if __name__ == "__main__":
         import swanlab as wandb
         wandb_id = ckp_data.get('wandb_id') if ckp_data else None
         resume = 'must' if wandb_id else None
-        wandb_run_name = f"MiniMind-Full-SFT-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
+        wandb_run_name = f"memoryLLM-512-Full-SFT-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
 
     # ========== 5. 定义模型、数据、优化器 ==========
@@ -149,11 +136,24 @@ if __name__ == "__main__":
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+    for param in model.parameters():
+        if param.grad is not None and param.grad.dtype != dtype:
+            param.grad = param.grad.to(dtype)
+        if param.data is not None and param.data.dtype != dtype:
+            param.data = param.data.to(dtype)
 
     # ========== 6. 从ckp恢复状态 ==========
     start_epoch, start_step = 0, 0
     if ckp_data:
-        model.load_state_dict(ckp_data['model'])
+        bad_buffer_suffixes = (
+            'multi_head_embedding.offsets',
+            'multi_head_embedding.head_vocab_sizes',
+        )
+        ckp_data['model'] = {
+            k: v for k, v in ckp_data['model'].items()
+            if not k.endswith(bad_buffer_suffixes)
+        }
+        model.load_state_dict(ckp_data['model'], strict=False)
         optimizer.load_state_dict(ckp_data['optimizer'])
         scaler.load_state_dict(ckp_data['scaler'])
         start_epoch = ckp_data['epoch']

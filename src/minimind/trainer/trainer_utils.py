@@ -13,7 +13,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer
-from model.model_minimind_with_memory import MiniMindForCausalLM
+from model.model_minimind_engram import MiniMindForCausalLM
 
 def get_model_params(model, config):
     total = sum(p.numel() for p in model.parameters()) / 1e6
@@ -70,7 +70,10 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
         raw_model = model.module if isinstance(model, DistributedDataParallel) else model
         raw_model = getattr(raw_model, '_orig_mod', raw_model)
         state_dict = raw_model.state_dict()
-        state_dict = {k: v.half().cpu() for k, v in state_dict.items()}
+        state_dict = {
+            k: (v.half().cpu() if torch.is_floating_point(v) else v.cpu())
+            for k, v in state_dict.items()
+        }
         ckp_tmp = ckp_path + '.tmp'
         torch.save(state_dict, ckp_tmp)
         os.replace(ckp_tmp, ckp_path)
@@ -124,7 +127,16 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
         moe_suffix = '_moe' if lm_config.use_moe else ''
         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
         weights = torch.load(weight_path, map_location=device)
+        bad_buffer_suffixes = (
+            'multi_head_embedding.offsets',
+            'multi_head_embedding.head_vocab_sizes',
+        )
+        weights = {
+            k: v for k, v in weights.items()
+            if not k.endswith(bad_buffer_suffixes)
+        }
         model.load_state_dict(weights, strict=False)
+        print(f'Load weight from {weight_path}')
 
     get_model_params(model, lm_config)
     Logger(f'Trainable Params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f}M')
