@@ -128,7 +128,7 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
         weights = torch.load(weight_path, map_location=device)
         bad_buffer_suffixes = (
-            'multi_head_embedding.offsets',
+            # 'multi_head_embedding.offsets',
             'multi_head_embedding.head_vocab_sizes',
         )
         weights = {

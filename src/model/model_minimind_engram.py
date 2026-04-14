@@ -4,6 +4,11 @@
 
 from transformers import PretrainedConfig
 
+import sys, os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
+from memory.engram import Engram, EngramConfig, BackBoneConfig
+
 
 class MiniMindConfig(PretrainedConfig):
     model_type = "minimind"
@@ -25,10 +30,6 @@ class MiniMindConfig(PretrainedConfig):
             rope_theta: int = 1000000.0,
             inference_rope_scaling: bool = False,
             flash_attn: bool = True,
-            ####################################################
-            # Here are the specific configurations of Memory
-            ####################################################
-            memory_size: int = 256,
             ####################################################
             # Here are the specific configurations of MOE
             # When use_moe is false, the following is invalid
@@ -69,10 +70,6 @@ class MiniMindConfig(PretrainedConfig):
         } if self.inference_rope_scaling else None
         self.flash_attn = flash_attn
         ####################################################
-        # Here are the specific configurations of Memory
-        ####################################################
-        self.memory_size = memory_size
-        ####################################################
         # Here are the specific configurations of MOE
         # When use_moe is false, the following is invalid
         ####################################################
@@ -97,71 +94,8 @@ import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 from typing import Optional, Tuple, List, Union
-from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
+from transformers import PreTrainedModel, GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
-
-
-class NeuralMemory(nn.Module):
-    """
-    A custom memory module that maintains a persistent buffer (`self.memory`)
-    and attempts to incorporate it into the forward pass of the LLM.
-
-    This is a *demo* approach and may not be fully differentiable
-    if we perform in-place or no_grad() updates. For large-scale usage,
-    a more sophisticated method is recommended.
-    """
-
-    def __init__(self, memory_size, input_dim, hidden_dim):
-        super(NeuralMemory, self).__init__()
-        # We'll store memory as a non-parameter buffer. If you want it to be trainable,
-        # consider nn.Parameter, but be mindful of in-place ops.
-        self.register_buffer("memory", torch.zeros(memory_size, hidden_dim))
-
-        # Learnable projections for converting from the model's hidden states
-        # into the memory space, and back out.
-        self.input_proj = nn.Linear(input_dim, hidden_dim)
-        self.output_proj = nn.Linear(hidden_dim, hidden_dim)
-
-    def forward(self, hidden_states):
-        """
-        Args:
-            hidden_states: (batch, seq_len, hidden_dim) from the LLM.
-
-        Returns:
-            A memory-augmented representation, also shape (batch, seq_len, hidden_dim).
-        """
-        # Project the hidden states into memory space
-        # shape: (batch, seq_len, hidden_dim)
-        x_proj = self.input_proj(hidden_states)
-
-        # We'll compute a simple 'surprise' measure w.r.t. our persistent memory
-        # memory: (memory_size, hidden_dim)
-        # We expand memory to match the batch+seq dims for a quick L2 measure
-        mem_expanded = self.memory.unsqueeze(0).unsqueeze(0)
-        # shape: (1, 1, memory_size, hidden_dim)
-        mem_expanded = mem_expanded.expand(
-            x_proj.size(0), x_proj.size(1), self.memory.size(0), self.memory.size(1)
-        )
-        x_expanded = x_proj.unsqueeze(2).expand_as(mem_expanded)
-        # shape: (batch, seq_len, memory_size, hidden_dim)
-
-        # L2 norm difference along hidden_dim => (batch, seq_len, memory_size)
-        difference = (x_expanded - mem_expanded).pow(2).sum(-1).sqrt()
-
-        # 'surprise' is the average difference across memory slots
-        # shape: (batch, seq_len, 1)
-        surprise = difference.mean(dim=-1, keepdim=True)
-
-        # In this simplistic approach, we update memory outside gradient flow
-        # by taking a running average with the mean of x_proj.
-        with torch.no_grad():
-            x_mean = x_proj.mean(dim=(0, 1))  # shape: (hidden_dim,)
-            self.memory.data = 0.9 * self.memory.data + 0.1 * x_mean
-
-        # Integrate 'surprise' into x_proj to produce an output
-        out = x_proj + surprise
-        out = self.output_proj(out)
-        return out, surprise
 
 
 class RMSNorm(torch.nn.Module):
@@ -203,8 +137,10 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     def rotate_half(x):
         return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
 
-    q_embed = (q * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q) * sin.unsqueeze(unsqueeze_dim))
-    k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(k) * sin.unsqueeze(unsqueeze_dim))
+    cos = cos.unsqueeze(unsqueeze_dim).type_as(q)
+    sin = sin.unsqueeze(unsqueeze_dim).type_as(q)
+    q_embed = (q * cos) + (rotate_half(q) * sin)
+    k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
 
 
@@ -421,7 +357,8 @@ class MOEFeedForward(nn.Module):
 
 
 class MiniMindBlock(nn.Module):
-    def __init__(self, layer_id: int, config: MiniMindConfig):
+    def __init__(self, layer_id: int, config: MiniMindConfig, engram_cfg: EngramConfig,
+                 engram_backbone_config: BackBoneConfig):
         super().__init__()
         self.num_attention_heads = config.num_attention_heads
         self.hidden_size = config.hidden_size
@@ -433,8 +370,20 @@ class MiniMindBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
 
-    def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+        self.engram = None
+        if layer_id in engram_cfg.layer_ids:
+            self.engram = Engram(layer_id=layer_id, config=engram_cfg, backbone_config=engram_backbone_config)
+
+    def forward(self, input_ids, hidden_states, position_embeddings, past_key_value=None, use_cache=False,
+                attention_mask=None, memory_update_enabled=False):
         residual = hidden_states
+        if self.engram is not None:
+            engram_out = self.engram(
+                hidden_states=hidden_states.unsqueeze(2),
+                input_ids=input_ids,
+                memory_update_enabled=memory_update_enabled
+            )
+            hidden_states = engram_out.squeeze(2) + hidden_states.unsqueeze(2)
         hidden_states, present_key_value = self.self_attn(
             self.input_layernorm(hidden_states), position_embeddings,
             past_key_value, use_cache, attention_mask
@@ -445,13 +394,21 @@ class MiniMindBlock(nn.Module):
 
 
 class MiniMindModel(nn.Module):
-    def __init__(self, config: MiniMindConfig):
+    def __init__(self, config: MiniMindConfig, engram_cfg: EngramConfig):
         super().__init__()
         self.config = config
+        self.engram_cfg = engram_cfg
+        self.engram_cfg.tokenizer_name_or_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'model'))
+        self.engram_cfg.n_embed_per_ngram = self.config.hidden_size
+        self.engram_cfg.engram_vocab_size = [self.config.vocab_size*5, self.config.vocab_size*5]
+        self.engram_cfg.layer_ids = [0, 1, 7, 8]
+
+        self.engram_backbone_config = BackBoneConfig(vocab_size=self.config.vocab_size, hidden_size=self.config.hidden_size, hc_mult=1)
+
         self.vocab_size, self.num_hidden_layers = config.vocab_size, config.num_hidden_layers
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.dropout = nn.Dropout(config.dropout)
-        self.layers = nn.ModuleList([MiniMindBlock(l, config) for l in range(self.num_hidden_layers)])
+        self.layers = nn.ModuleList([MiniMindBlock(l, config, self.engram_cfg, self.engram_backbone_config) for l in range(self.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         freqs_cos, freqs_sin = precompute_freqs_cis(dim=config.hidden_size // config.num_attention_heads,
@@ -460,12 +417,55 @@ class MiniMindModel(nn.Module):
         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
+    def get_engram_modules(self):
+        return [layer.engram for layer in self.layers if layer.engram is not None]
+
+    def enable_engram_lora(self, rank=8, alpha=16, dropout=0.0, target_modules=None):
+        for engram in self.get_engram_modules():
+            engram.enable_lora(
+                r=rank,
+                lora_alpha=alpha,
+                lora_dropout=dropout,
+                target_modules=target_modules
+            )
+
+    def set_engram_training_mode(self, train_base=False, train_lora=True, train_dynamic_memory=True):
+        for param in self.parameters():
+            param.requires_grad = False
+        for engram in self.get_engram_modules():
+            engram.set_trainable(
+                train_base=train_base,
+                train_lora=train_lora,
+                train_dynamic_memory=train_dynamic_memory
+            )
+
+    def get_engram_trainable_parameters(self):
+        params = []
+        for engram in self.get_engram_modules():
+            params.extend(engram.get_trainable_parameters())
+        return params
+
+    def update_engram_memory(self, input_ids, init_dtype=None, init_device=None):
+        created_total = 0
+        for engram in self.get_engram_modules():
+            created_total += engram.update_memory(
+                input_ids=input_ids,
+                init_dtype=init_dtype,
+                init_device=init_device
+            )
+        return created_total
+
+    def set_engram_dynamic_memory_enabled(self, enabled: bool):
+        for engram in self.get_engram_modules():
+            engram.use_dynamic_memory = bool(enabled)
+
     def forward(self,
                 input_ids: Optional[torch.Tensor] = None,
                 attention_mask: Optional[torch.Tensor] = None,
                 past_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
                 use_cache: bool = False,
                 **kwargs):
+        memory_update_enabled = kwargs.pop("memory_update_enabled", False)
         batch_size, seq_length = input_ids.shape
         if hasattr(past_key_values, 'layers'): past_key_values = None
         past_key_values = past_key_values or [None] * len(self.layers)
@@ -481,11 +481,13 @@ class MiniMindModel(nn.Module):
         presents = []
         for layer_idx, (layer, past_key_value) in enumerate(zip(self.layers, past_key_values)):
             hidden_states, present = layer(
+                input_ids,
                 hidden_states,
                 position_embeddings,
                 past_key_value=past_key_value,
                 use_cache=use_cache,
-                attention_mask=attention_mask
+                attention_mask=attention_mask,
+                memory_update_enabled=memory_update_enabled
             )
             presents.append(present)
 
@@ -501,20 +503,40 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     def __init__(self, config: MiniMindConfig = None):
         self.config = config or MiniMindConfig()
         super().__init__(self.config)
-        self.model = MiniMindModel(self.config)
+        self.model = MiniMindModel(self.config, EngramConfig())
         self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
         self.model.embed_tokens.weight = self.lm_head.weight
 
-        self.memory_module = NeuralMemory(self.config.memory_size, self.config.hidden_size, self.config.hidden_size)
+    def configure_engram_adaptation(
+            self,
+            use_lora=False,
+            lora_rank=8,
+            lora_alpha=16,
+            lora_dropout=0.0,
+            lora_targets=None,
+            use_dynamic_memory=True
+    ):
+        if use_lora:
+            self.model.enable_engram_lora(
+                rank=lora_rank,
+                alpha=lora_alpha,
+                dropout=lora_dropout,
+                target_modules=lora_targets
+            )
+        self.model.set_engram_dynamic_memory_enabled(use_dynamic_memory)
 
-        # This extra attention block is optional.
-        # If you want to combine the memory output with the original hidden states,
-        # you can add a MultiHeadAttention or cross-attention layer.
-        self.memory_attention = nn.MultiheadAttention(
-            embed_dim=self.config.hidden_size,
-            num_heads=8,
-            batch_first=True
+    def prepare_engram_finetune(self, train_base=False, train_lora=True, train_dynamic_memory=True):
+        for param in self.parameters():
+            param.requires_grad = False
+        self.model.set_engram_training_mode(
+            train_base=train_base,
+            train_lora=train_lora,
+            train_dynamic_memory=train_dynamic_memory
         )
+        return self.model.get_engram_trainable_parameters()
+
+    def update_engram_memory(self, input_ids, init_dtype=None, init_device=None):
+        return self.model.update_engram_memory(input_ids=input_ids, init_dtype=init_dtype, init_device=init_device)
 
     def forward(self,
                 input_ids: Optional[torch.Tensor] = None,
@@ -531,27 +553,8 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
             use_cache=use_cache,
             **args
         )
-
-        # Step 2: Pass through memory module
-        memory_augmented, surprise = self.memory_module.forward(hidden_states)
-        # shape: (batch, seq_len, hidden_dim)
-
-        # Step 3: Optionally combine memory_augmented with original hidden_states via attention
-        combined_output, _ = self.memory_attention(
-            query=hidden_states,
-            key=memory_augmented,
-            value=memory_augmented,
-            need_weights=False,
-        )
-        # shape: (batch, seq_len, hidden_dim)
-
-        # Step 4: Pass combined output through Qwen's final language modeling head
-        # Qwen3ForCausalLM expects to handle final logits by using
-        # self.qwen_model.lm_head(...) on the final hidden states.
-        # We'll do that ourselves to keep it explicit:
-
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        logits = self.lm_head(combined_output[:, slice_indices, :])
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
 
         loss = None
         if labels is not None:

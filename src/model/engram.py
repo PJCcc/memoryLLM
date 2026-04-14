@@ -35,18 +35,38 @@ import torch.nn as nn
 from transformers import AutoTokenizer
 from tokenizers import normalizers, Regex
 
-
 @dataclass
 class EngramConfig:
-    tokenizer_name_or_path: str = "../model"
-    engram_vocab_size: List[int] = field(default_factory=lambda: [129280 * 5, 129280 * 5])
+    tokenizer_name_or_path: str = "deepseek-ai/DeepSeek-V3"
+    engram_vocab_size: List[int] = field(default_factory=lambda: [129280*5, 129280*5])
     max_ngram_size: int = 3
     n_embed_per_ngram: int = 512
-    n_head_per_ngram: int = 8
+    n_head_per_ngram: int = 2
     layer_ids: List[int] = field(default_factory=lambda: [1, 15])
     pad_id: int = 2
     seed: int = 0
     kernel_size: int = 4
+    use_lora: bool = False
+    lora_rank: int = 8
+    lora_alpha: int = 16
+    lora_dropout: float = 0.0
+    lora_targets: List[str] = field(default_factory=lambda: ["value_proj", "key_projs"])
+    use_dynamic_memory: bool = False
+    dynamic_memory_init_std: float = 0.02
+    warmup_steps: int = 0
+    soft_constraint_steps: int = 0
+
+    @classmethod
+    def from_dict(cls, config_dict):
+        valid_keys = cls.__dataclass_fields__.keys()
+        filtered_dict = {k: v for k, v in config_dict.items() if k in valid_keys}
+        return cls(**filtered_dict)
+
+    def to_dict(self):
+        return {
+            field.name: getattr(self, field.name)
+            for field in self.__dataclass_fields__.values()
+        }
 
 
 @dataclass
@@ -54,16 +74,20 @@ class BackBoneConfig:
     hidden_size: int = 1024
     hc_mult: int = 4
     vocab_size: int = 129280
-    num_layers: int = 10
+    num_layers: int = 30
 
+engram_cfg = EngramConfig()
+backbone_config = BackBoneConfig()
+_GLOBAL_STEP = 0
 
-# engram_cfg = EngramConfig()
-# backbone_config = BackBoneConfig()
+def set_global_step(step: int):
+    global _GLOBAL_STEP
+    _GLOBAL_STEP = step
 
 class CompressedTokenizer:
     def __init__(
-            self,
-            tokenizer_name_or_path,
+        self,
+        tokenizer_name_or_path,
     ):
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_name_or_path, trust_remote_code=True)
 
@@ -125,16 +149,15 @@ class CompressedTokenizer:
     def __call__(self, input_ids):
         return self._compress(input_ids)
 
-
 class ShortConv(nn.Module):
     def __init__(
-            self,
-            hidden_size: int,
-            kernel_size: int = 4,
-            dilation: int = 1,
-            norm_eps: float = 1e-5,
-            hc_mult: int = 4,
-            activation: bool = True,
+        self,
+        hidden_size: int,
+        kernel_size: int = 4,
+        dilation: int = 1,
+        norm_eps: float = 1e-5,
+        hc_mult: int = 4,
+        activation: bool = True,
     ):
         super().__init__()
         self.hc_mult = hc_mult
@@ -150,6 +173,9 @@ class ShortConv(nn.Module):
             padding=(kernel_size - 1) * dilation,
             dilation=dilation,
         )
+
+        # Initialize weights to zero
+        # nn.init.zeros_(self.conv.weight)
 
         self.norms = nn.ModuleList([
             nn.RMSNorm(hidden_size, eps=norm_eps)
@@ -184,7 +210,6 @@ class ShortConv(nn.Module):
 
         return y
 
-
 def find_next_prime(start, seen_primes):
     candidate = start + 1
     while True:
@@ -192,18 +217,18 @@ def find_next_prime(start, seen_primes):
             return candidate
         candidate += 1
 
-
 class NgramHashMapping:
+
     def __init__(
-            self,
-            engram_vocab_size,
-            max_ngram_size,
-            n_embed_per_ngram,
-            n_head_per_ngram,
-            layer_ids,
-            tokenizer_name_or_path,
-            pad_id,
-            seed,
+        self,
+        engram_vocab_size,
+        max_ngram_size,
+        n_embed_per_ngram,
+        n_head_per_ngram,
+        layer_ids,
+        tokenizer_name_or_path,
+        pad_id,
+        seed,
     ):
         self.vocab_size_per_ngram = engram_vocab_size
         self.max_ngram_size = max_ngram_size
@@ -268,9 +293,9 @@ class NgramHashMapping:
         return vocab_size_across_layers
 
     def _get_ngram_hashes(
-            self,
-            input_ids: np.ndarray,
-            layer_id: int,
+        self,
+        input_ids: np.ndarray,
+        layer_id: int,
     ) -> np.ndarray:
         x = np.asarray(input_ids, dtype=np.int64)
         B, T = x.shape
@@ -280,7 +305,7 @@ class NgramHashMapping:
         def shift_k(k: int) -> np.ndarray:
             if k == 0: return x
             shifted = np.pad(x, ((0, 0), (k, 0)),
-                             mode='constant', constant_values=self.pad_id)[:, :T]
+                                mode='constant', constant_values=self.pad_id)[:, :T]
             return shifted
 
         base_shifts = [shift_k(k) for k in range(self.max_ngram_size)]
@@ -310,7 +335,6 @@ class NgramHashMapping:
             hash_ids_for_all_layers[layer_id] = self._get_ngram_hashes(input_ids, layer_id=layer_id)
         return hash_ids_for_all_layers
 
-
 class MultiHeadEmbedding(nn.Module):
     def __init__(self, list_of_N: List[int], D: int):
         super().__init__()
@@ -322,210 +346,200 @@ class MultiHeadEmbedding(nn.Module):
             offsets.append(offsets[-1] + n)
 
         self.register_buffer("offsets", torch.tensor(offsets, dtype=torch.long))
-        self.register_buffer("head_vocab_sizes", torch.tensor(list_of_N, dtype=torch.long))
 
-        total_N = int(sum(list_of_N))
+        total_N = sum(list_of_N)
         self.embedding = nn.Embedding(num_embeddings=total_N, embedding_dim=D)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        safe_input_ids = torch.remainder(input_ids, self.head_vocab_sizes)
-        shifted_input_ids = safe_input_ids + self.offsets
-        shifted_input_ids = shifted_input_ids.clamp_max(self.embedding.num_embeddings - 1)
+        shifted_input_ids = input_ids + self.offsets
         output = self.embedding(shifted_input_ids)
 
         return output
 
 
+class LoRALinear(nn.Module):
+    def __init__(self, linear_layer: nn.Linear, r: int = 8, lora_alpha: int = 16, lora_dropout: float = 0.0):
+        super().__init__()
+        if r <= 0:
+            raise ValueError("LoRA rank must be positive.")
+        self.linear = linear_layer
+        self.linear.weight.requires_grad = False
+        if self.linear.bias is not None:
+            self.linear.bias.requires_grad = False
+
+        self.r = r
+        self.lora_alpha = lora_alpha
+        self.scaling = self.lora_alpha / self.r
+        self.lora_dropout = nn.Dropout(p=lora_dropout) if lora_dropout > 0 else nn.Identity()
+
+        in_features = self.linear.in_features
+        out_features = self.linear.out_features
+
+        self.lora_A = nn.Linear(in_features, r, bias=False)
+        self.lora_B = nn.Linear(r, out_features, bias=False)
+
+        nn.init.kaiming_uniform_(self.lora_A.weight, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_B.weight)
+
+    def forward(self, x):
+        result = self.linear(x)
+        lora_result = self.lora_B(self.lora_A(self.lora_dropout(x))) * self.scaling
+        return result + lora_result
+
+
 class Engram(nn.Module):
-    def __init__(self, layer_id, config, backbone_config):
+    def __init__(
+        self,
+        layer_id,
+        config: EngramConfig,
+        backbone_hidden_size: int,
+        backbone_hc_mult: int,
+    ):
         super().__init__()
         self.layer_id = layer_id
-        self.engram_cfg = config
-        self.backbone_config = backbone_config
+
+        # Use provided config or fall back to global default
+        self.config = config if config is not None else engram_cfg
+
+        # Backbone params are now passed in (no global backbone_config dependency inside Engram)
+        self.backbone_hidden_size = int(backbone_hidden_size)
+        self.backbone_hc_mult = int(backbone_hc_mult)
+
         self.hash_mapping = NgramHashMapping(
-            engram_vocab_size=self.engram_cfg.engram_vocab_size,
-            max_ngram_size=self.engram_cfg.max_ngram_size,
-            n_embed_per_ngram=self.engram_cfg.n_embed_per_ngram,
-            n_head_per_ngram=self.engram_cfg.n_head_per_ngram,
-            layer_ids=self.engram_cfg.layer_ids,
-            tokenizer_name_or_path=self.engram_cfg.tokenizer_name_or_path,
-            pad_id=self.engram_cfg.pad_id,
-            seed=self.engram_cfg.seed,
+            engram_vocab_size=self.config.engram_vocab_size,
+            max_ngram_size=self.config.max_ngram_size,
+            n_embed_per_ngram=self.config.n_embed_per_ngram,
+            n_head_per_ngram=self.config.n_head_per_ngram,
+            layer_ids=self.config.layer_ids,
+            tokenizer_name_or_path=self.config.tokenizer_name_or_path,
+            pad_id=self.config.pad_id,
+            seed=self.config.seed,
         )
         self.multi_head_embedding = MultiHeadEmbedding(
             list_of_N=[x for y in self.hash_mapping.vocab_size_across_layers[self.layer_id] for x in y],
-            D=self.engram_cfg.n_embed_per_ngram // self.engram_cfg.n_head_per_ngram,
+            D=self.config.n_embed_per_ngram // self.config.n_head_per_ngram,
         )
+
         self.short_conv = ShortConv(
-            hidden_size=backbone_config.hidden_size,
-            kernel_size=self.engram_cfg.kernel_size,
-            dilation=self.engram_cfg.max_ngram_size,
-            hc_mult=backbone_config.hc_mult,
+            hidden_size=self.backbone_hidden_size,
+            kernel_size=self.config.kernel_size,
+            dilation=self.config.max_ngram_size,
+            hc_mult=self.backbone_hc_mult,
         )
-        engram_hidden_size = (self.engram_cfg.max_ngram_size - 1) * self.engram_cfg.n_embed_per_ngram
-        self.engram_hidden_size = engram_hidden_size
-        self.value_proj = nn.Linear(engram_hidden_size, backbone_config.hidden_size)
+
+        engram_hidden_size = (self.config.max_ngram_size - 1) * self.config.n_embed_per_ngram
+        self.value_proj = nn.Linear(engram_hidden_size, self.backbone_hidden_size)
         self.key_projs = nn.ModuleList(
-            [nn.Linear(engram_hidden_size, backbone_config.hidden_size) for _ in range(backbone_config.hc_mult)]
+            [nn.Linear(engram_hidden_size, self.backbone_hidden_size) for _ in range(self.backbone_hc_mult)]
         )
-        self.norm1 = nn.ModuleList([nn.RMSNorm(backbone_config.hidden_size) for _ in range(backbone_config.hc_mult)])
-        self.norm2 = nn.ModuleList([nn.RMSNorm(backbone_config.hidden_size) for _ in range(backbone_config.hc_mult)])
-        self.dynamic_memory = nn.ModuleDict(
-            {str(n): nn.ParameterDict() for n in range(2, self.engram_cfg.max_ngram_size + 1)}
+        # (Optional) lightweight norms for gating
+        self.norm1 = nn.ModuleList(
+            [nn.RMSNorm(self.backbone_hidden_size) for _ in range(self.backbone_hc_mult)]
         )
+        self.norm2 = nn.ModuleList(
+            [nn.RMSNorm(self.backbone_hidden_size) for _ in range(self.backbone_hc_mult)]
+        )
+
         self._new_memory_parameters = []
+        self.last_created_memory_count = 0
 
-    def _compress_input_ids(self, input_ids):
-        if isinstance(input_ids, torch.Tensor):
-            input_np = input_ids.detach().cpu().numpy()
-        else:
-            input_np = np.asarray(input_ids, dtype=np.int64)
-        return self.hash_mapping.compressed_tokenizer(input_np)
-
-    def _build_ngram_tokens(self, compressed_ids: np.ndarray, ngram_size: int) -> np.ndarray:
-        B, T = compressed_ids.shape
-        tokens = []
-        for k in range(ngram_size):
-            if k == 0:
-                tokens.append(compressed_ids)
-            else:
-                shifted = np.pad(
-                    compressed_ids,
-                    ((0, 0), (k, 0)),
-                    mode='constant',
-                    constant_values=self.hash_mapping.pad_id
-                )[:, :T]
-                tokens.append(shifted)
-        return np.stack(tokens, axis=-1)
-
-    def _ngram_key(self, token_values: np.ndarray) -> str:
-        return "_".join(map(str, token_values.tolist()))
-
-    def _lookup_dynamic_memory(self, input_ids, device, dtype):
-        compressed_ids = self._compress_input_ids(input_ids)
-        B, T = compressed_ids.shape
-        per_ngram_embeddings = []
-
-        for n in range(2, self.engram_cfg.max_ngram_size + 1):
-            ngram_table = self.dynamic_memory[str(n)]
-            ngram_tokens = self._build_ngram_tokens(compressed_ids, n).reshape(-1, n)
-            default_vec = torch.zeros(
-                self.engram_cfg.n_embed_per_ngram,
-                dtype=dtype,
-                device=device
+        # Dynamic memory & LoRA are optional. Default off unless explicitly enabled.
+        self.use_dynamic_memory = bool(self.config.use_dynamic_memory)
+        if bool(self.config.use_lora):
+            self.enable_lora(
+                r=self.config.lora_rank,
+                lora_alpha=self.config.lora_alpha,
+                lora_dropout=self.config.lora_dropout,
+                target_modules=self.config.lora_targets,
             )
-            gathered = []
-            for token_values in ngram_tokens:
-                key = self._ngram_key(token_values)
-                if key in ngram_table:
-                    gathered.append(ngram_table[key].to(device=device, dtype=dtype))
-                else:
-                    gathered.append(default_vec)
-            ngram_embedding = torch.stack(gathered, dim=0).view(B, T, self.engram_cfg.n_embed_per_ngram)
-            per_ngram_embeddings.append(ngram_embedding)
 
-        return torch.cat(per_ngram_embeddings, dim=-1)
+    def forward(self, hidden_states, input_ids, memory_update_enabled: bool = False):
+        """Engram forward.
 
-    def forward(self, hidden_states, input_ids):
+        Args:
+            hidden_states: [B, L, HC_MULT, D]
+            input_ids:     [B, L]
+            memory_update_enabled: (demo flag) currently ignored unless dynamic memory is implemented.
         """
-        hidden_states: [B, L, HC_MULT, D]
-        input_ids: [B, L]
-        """
-        if self.training:
-            self.update_memory(input_ids)
+        # NOTE: dynamic memory writing/lookup is not implemented in this repo version yet.
+        # Keep the flag for API compatibility, but do not call missing methods.
+        _ = memory_update_enabled
+
         hash_input_ids = torch.from_numpy(self.hash_mapping.hash(input_ids)[self.layer_id]).to(input_ids.device)
         embeddings = self.multi_head_embedding(hash_input_ids).flatten(start_dim=-2)
-        embeddings = embeddings + self._lookup_dynamic_memory(
-            input_ids,
-            device=embeddings.device,
-            dtype=embeddings.dtype
-        )
+        if self.use_dynamic_memory:
+            raise NotImplementedError(
+                "use_dynamic_memory=True 需要实现 update_memory/_lookup_dynamic_memory；"
+                "当前版本仅支持静态 engram embedding 表微调。"
+            )
         gates = []
-        for hc_idx in range(self.backbone_config.hc_mult):
+        for hc_idx in range(self.backbone_hc_mult):
             key = self.key_projs[hc_idx](embeddings)
             normed_key = self.norm1[hc_idx](key)
             query = hidden_states[:, :, hc_idx, :]
             normed_query = self.norm2[hc_idx](query)
-            gate = (normed_key * normed_query).sum(dim=-1) / math.sqrt(self.backbone_config.hidden_size)
+            gate = (normed_key * normed_query).sum(dim=-1) / math.sqrt(self.backbone_hidden_size)
             gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
             gate = gate.sigmoid().unsqueeze(-1)
             gates.append(gate)
+
         gates = torch.stack(gates, dim=2)
+
+        # Warmup logic: if current step < warmup_steps, force gates to 1 (pass-through)
+        if _GLOBAL_STEP < self.config.warmup_steps:
+             gates = torch.ones_like(gates)
+        elif _GLOBAL_STEP < self.config.warmup_steps + self.config.soft_constraint_steps:
+             gates = gates.clamp_min(0.1)
+
         value = gates * self.value_proj(embeddings).unsqueeze(2)
         output = value + self.short_conv(value)
         return output
 
-    def update_memory(self, input_ids=None):
-        if input_ids is None:
-            return 0
+class TransformerBlock(nn.Module):
+    def __init__(self, layer_id):
+        super().__init__()
+        self.attn = lambda x:x
+        self.moe  = lambda x:x
+        self.engram = None
+        if layer_id in engram_cfg.layer_ids:
+            self.engram = Engram(
+                layer_id=layer_id,
+                config=engram_cfg,
+                backbone_hidden_size=backbone_config.hidden_size,
+                backbone_hc_mult=backbone_config.hc_mult,
+            )
 
-        compressed_ids = self._compress_input_ids(input_ids)
-        created_count = 0
-        device = self.value_proj.weight.device
-        dtype = self.value_proj.weight.dtype
+    def forward(self,input_ids,hidden_states):
+        if self.engram is not None:
+            hidden_states = self.engram(hidden_states=hidden_states,input_ids=input_ids) + hidden_states
+        hidden_states = self.attn(hidden_states) + hidden_states
+        hidden_states = self.moe(hidden_states) + hidden_states
+        return hidden_states
 
-        for n in range(2, self.engram_cfg.max_ngram_size + 1):
-            ngram_table = self.dynamic_memory[str(n)]
-            ngram_tokens = self._build_ngram_tokens(compressed_ids, n).reshape(-1, n)
-            for token_values in ngram_tokens:
-                key = self._ngram_key(token_values)
-                if key not in ngram_table:
-                    parameter = nn.Parameter(
-                        torch.empty(self.engram_cfg.n_embed_per_ngram, device=device, dtype=dtype)
-                    )
-                    nn.init.normal_(parameter, mean=0.0, std=0.02)
-                    ngram_table[key] = parameter
-                    self._new_memory_parameters.append(parameter)
-                    created_count += 1
-        return created_count
+if __name__ == '__main__':
+    LLM = [
+        nn.Embedding(backbone_config.vocab_size,backbone_config.hidden_size),
+        *[TransformerBlock(layer_id=layer_id) for layer_id in range(backbone_config.num_layers)],
+        nn.Linear(backbone_config.hidden_size, backbone_config.vocab_size)
+    ]
 
-    def pop_new_memory_parameters(self):
-        new_parameters = self._new_memory_parameters
-        self._new_memory_parameters = []
-        return new_parameters
+    text = "Only Alexander the Great could tame the horse Bucephalus."
+    tokenizer = AutoTokenizer.from_pretrained(engram_cfg.tokenizer_name_or_path,trust_remote_code=True)
+    input_ids = tokenizer(text,return_tensors='pt').input_ids
 
+    B,L = input_ids.shape
 
-# class TransformerBlock(nn.Module):
-#     def __init__(self, layer_id):
-#         super().__init__()
-#         self.attn = lambda x: x
-#         self.moe = lambda x: x
-#         self.engram = None
-#         if layer_id in engram_cfg.layer_ids:
-#             self.engram = Engram(layer_id=layer_id)
-#
-#     def forward(self, input_ids, hidden_states):
-#         if self.engram is not None:
-#             hidden_states = self.engram(hidden_states=hidden_states, input_ids=input_ids) + hidden_states
-#         hidden_states = self.attn(hidden_states) + hidden_states
-#         hidden_states = self.moe(hidden_states) + hidden_states
-#         return hidden_states
+    for idx, layer in enumerate(LLM):
+        if idx == 0:
+            hidden_states = LLM[0](input_ids)
+            ## mock hyper-connection
+            hidden_states = hidden_states.unsqueeze(2).expand(-1, -1, backbone_config.hc_mult, -1)
+        elif idx == len(LLM)-1:
+            ## mock hyper-connection
+            hidden_states = hidden_states[:,:,0,:]
+            output = layer(hidden_states)
+        else:
+            hidden_states = layer(input_ids=input_ids,hidden_states=hidden_states)
 
-
-# if __name__ == '__main__':
-#     LLM = [
-#         nn.Embedding(backbone_config.vocab_size, backbone_config.hidden_size),
-#         *[TransformerBlock(layer_id=layer_id) for layer_id in range(backbone_config.num_layers)],
-#         nn.Linear(backbone_config.hidden_size, backbone_config.vocab_size)
-#     ]
-#
-#     text = "Only Alexander the Great could tame the horse Bucephalus."
-#     tokenizer = AutoTokenizer.from_pretrained(engram_cfg.tokenizer_name_or_path, trust_remote_code=True)
-#     input_ids = tokenizer(text, return_tensors='pt').input_ids
-#
-#     B, L = input_ids.shape
-#
-#     for idx, layer in enumerate(LLM):
-#         if idx == 0:
-#             hidden_states = LLM[0](input_ids)
-#             ## mock hyper-connection
-#             hidden_states = hidden_states.unsqueeze(2).expand(-1, -1, backbone_config.hc_mult, -1)
-#         elif idx == len(LLM) - 1:
-#             ## mock hyper-connection
-#             hidden_states = hidden_states[:, :, 0, :]
-#             output = layer(hidden_states)
-#         else:
-#             hidden_states = layer(input_ids=input_ids, hidden_states=hidden_states)
-#
-#     print("✅ Forward Complete!")
-#     print(f"{input_ids.shape=}\n{output.shape=}")
+    print("✅ Forward Complete!")
+    print(f"{input_ids.shape=}\n{output.shape=}")
