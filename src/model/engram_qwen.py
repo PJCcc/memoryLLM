@@ -9,7 +9,7 @@ from transformers.masking_utils import (
 )
 from typing import Optional
 from loguru import logger
-from memory.engram import Engram, EngramConfig
+from .engram import Engram, EngramConfig
 
 
 SKIP_ENGRAM = True
