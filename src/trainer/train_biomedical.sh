@@ -9,17 +9,16 @@ export HF_ENDPOINT=https://hf-mirror.com
 
 # Dataset Configuration
 # Biomedical dataset path
-DATA_PATH="/app/memoryLLM/src/minimind/dataset/biomed/*.parquet"
+DATA_PATH="dataset/biomed/*.parquet"
 DATA_CONFIG="default"
 
-MODEL="/app/weights/Qwen3-0.6B"
+MODEL="Qwen3-0.6B"
 # Use the checkpoint as the starting model to apply new LR
-# MODEL="output_engram_biomedical_edu4/Jan21_16-39-57/checkpoint-500"
 
 DS_CONFIG_PATH="ds_config_zero2.json"
 USE_LORA=False
 Q_LORA=False
-OUTPUT_DIR="output_engram_biomedical_edu4_4layers_20kvocab"
+OUTPUT_DIR="checkpoints"
 ENGRAM_WARMUP_STEPS=0
 ENGRAM_SOFT_CONSTRAINT_STEPS=0
 ENGRAM_VOCAB_SIZE="20000 2000"
