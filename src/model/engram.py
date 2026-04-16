@@ -23,7 +23,7 @@ pip install torch numpy transformers sympy
 """
 
 ## built-in
-from typing import List
+from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass, field
 import math
 
@@ -51,8 +51,17 @@ class EngramConfig:
     lora_alpha: int = 16
     lora_dropout: float = 0.0
     lora_targets: List[str] = field(default_factory=lambda: ["value_proj", "key_projs"])
+
+    # Dynamic (test-time writable) memory
+    # When enabled, Engram maintains a small key->value cache updated online.
+    # This is NOT trained by gradients; it's updated by explicit rules.
     use_dynamic_memory: bool = False
     dynamic_memory_init_std: float = 0.02
+    dynamic_memory_capacity: int = 65536
+    dynamic_memory_decay: float = 0.98  # EMA decay for existing slots
+    dynamic_memory_lr: float = 1.0      # how much of new content to blend in
+    dynamic_memory_replace: str = "fifo"  # fifo|random (future)
+
     warmup_steps: int = 0
     soft_constraint_steps: int = 0
 
@@ -445,6 +454,9 @@ class Engram(nn.Module):
 
         # Dynamic memory & LoRA are optional. Default off unless explicitly enabled.
         self.use_dynamic_memory = bool(self.config.use_dynamic_memory)
+        if self.use_dynamic_memory:
+            self._init_dynamic_memory()
+
         if bool(self.config.use_lora):
             self.enable_lora(
                 r=self.config.lora_rank,
@@ -453,25 +465,147 @@ class Engram(nn.Module):
                 target_modules=self.config.lora_targets,
             )
 
+    def _init_dynamic_memory(self):
+        """Initialize online writable memory (a small key->value cache).
+
+        We cache per-head embedding vectors for hashed ngram ids. Lookup is O(#tokens)
+        with a Python dict; capacity is bounded.
+
+        This memory is updated by explicit rules (EMA blending), not gradients.
+        """
+        self.dynamic_capacity = int(self.config.dynamic_memory_capacity)
+        self.dynamic_decay = float(self.config.dynamic_memory_decay)
+        self.dynamic_lr = float(self.config.dynamic_memory_lr)
+
+        # Head embedding dim (per hashed id)
+        self._dyn_head_dim = int(self.config.n_embed_per_ngram // self.config.n_head_per_ngram)
+
+        # Total number of heads produced by hash(): (max_ngram_size-1) * n_head_per_ngram
+        self._dyn_num_heads = int((self.config.max_ngram_size - 1) * self.config.n_head_per_ngram)
+
+        # Storage: slot -> id, value
+        self.register_buffer(
+            "_dyn_ids",
+            torch.full((self.dynamic_capacity,), -1, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_dyn_values",
+            torch.zeros((self.dynamic_capacity, self._dyn_head_dim), dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_dyn_ptr",
+            torch.zeros((), dtype=torch.long),
+            persistent=False,
+        )
+
+        # Python-side index for fast lookup
+        self._dyn_index: Dict[int, int] = {}
+
+        # Precompute offsets (same as MultiHeadEmbedding) so each head has unique id space.
+        offsets = self.multi_head_embedding.offsets.detach().cpu().tolist()
+        self._dyn_offsets = torch.tensor(offsets, dtype=torch.long)  # on CPU, moved on use
+
+    def _flatten_hash_ids(self, hash_ids: torch.Tensor) -> torch.Tensor:
+        """Convert hash_ids [B,T,H] into global ids [B,T,H] by adding per-head offsets."""
+        if self._dyn_offsets.device != hash_ids.device:
+            self._dyn_offsets = self._dyn_offsets.to(hash_ids.device)
+        return hash_ids + self._dyn_offsets.view(1, 1, -1)
+
+    def _lookup_dynamic_memory(self, flat_ids: torch.Tensor) -> torch.Tensor:
+        """Lookup dynamic memory for flat ids.
+
+        Args:
+            flat_ids: [B,T,H] global ids.
+        Returns:
+            dyn: [B,T,H,head_dim] (float32)
+        """
+        B, T, H = flat_ids.shape
+        out = torch.zeros((B, T, H, self._dyn_head_dim), device=flat_ids.device, dtype=torch.float32)
+
+        # Flatten for iteration
+        ids_cpu = flat_ids.detach().to("cpu", non_blocking=True).view(-1).tolist()
+        # Build an index list of slots; -1 if not found
+        slots = [self._dyn_index.get(int(i), -1) for i in ids_cpu]
+        if all(s < 0 for s in slots):
+            return out
+
+        slots_t = torch.tensor(slots, device=flat_ids.device, dtype=torch.long).view(B, T, H)
+        mask = slots_t >= 0
+        if mask.any():
+            vals = self._dyn_values.to(flat_ids.device)
+            out[mask] = vals[slots_t[mask]].to(out.dtype)
+        return out
+
+    @torch.no_grad()
+    def update_memory(self, flat_ids: torch.Tensor, new_vecs: torch.Tensor):
+        """Online update dynamic memory.
+
+        Args:
+            flat_ids: [B,T,H] global ids
+            new_vecs: [B,T,H,head_dim] content to write (float/half ok)
+
+        Update rule:
+            existing: v <- decay*v + (1-decay)*lr*new
+            new slot: v <- lr*new
+        """
+        if flat_ids.numel() == 0:
+            return
+
+        flat_ids_cpu = flat_ids.detach().to("cpu", non_blocking=True).view(-1).tolist()
+        new_vecs_f = new_vecs.detach().float().to(self._dyn_values.device)
+        new_vecs_f = new_vecs_f.view(-1, self._dyn_head_dim)
+
+        ptr = int(self._dyn_ptr.item())
+
+        for idx, kid in enumerate(flat_ids_cpu):
+            kid_int = int(kid)
+            slot = self._dyn_index.get(kid_int)
+            if slot is None:
+                # insert/replace
+                slot = ptr
+                old_id = int(self._dyn_ids[slot].item())
+                if old_id != -1:
+                    self._dyn_index.pop(old_id, None)
+                self._dyn_ids[slot] = kid_int
+                self._dyn_index[kid_int] = slot
+                self._dyn_values[slot].copy_(self.dynamic_lr * new_vecs_f[idx])
+                ptr = (ptr + 1) % self.dynamic_capacity
+            else:
+                # EMA blend
+                self._dyn_values[slot].mul_(self.dynamic_decay).add_(
+                    new_vecs_f[idx], alpha=(1.0 - self.dynamic_decay) * self.dynamic_lr
+                )
+
+        self._dyn_ptr.fill_(ptr)
+
     def forward(self, hidden_states, input_ids, memory_update_enabled: bool = False):
         """Engram forward.
 
         Args:
             hidden_states: [B, L, HC_MULT, D]
             input_ids:     [B, L]
-            memory_update_enabled: (demo flag) currently ignored unless dynamic memory is implemented.
+            memory_update_enabled: if True and use_dynamic_memory, write current embeddings into memory.
         """
-        # NOTE: dynamic memory writing/lookup is not implemented in this repo version yet.
-        # Keep the flag for API compatibility, but do not call missing methods.
-        _ = memory_update_enabled
-
         hash_input_ids = torch.from_numpy(self.hash_mapping.hash(input_ids)[self.layer_id]).to(input_ids.device)
-        embeddings = self.multi_head_embedding(hash_input_ids).flatten(start_dim=-2)
+
+        # Static embeddings
+        static_emb = self.multi_head_embedding(hash_input_ids)  # [B,T,H,head_dim]
+
+        # Dynamic memory read/write (optional)
         if self.use_dynamic_memory:
-            raise NotImplementedError(
-                "use_dynamic_memory=True 需要实现 update_memory/_lookup_dynamic_memory；"
-                "当前版本仅支持静态 engram embedding 表微调。"
-            )
+            flat_ids = self._flatten_hash_ids(hash_input_ids)
+            dyn_emb = self._lookup_dynamic_memory(flat_ids)
+            emb = static_emb.float() + dyn_emb  # combine
+            if memory_update_enabled:
+                # Write the (static) content; you can also choose to write `emb`.
+                self.update_memory(flat_ids, static_emb)
+        else:
+            emb = static_emb.float()
+
+        embeddings = emb.flatten(start_dim=-2).to(static_emb.dtype)
+
         gates = []
         for hc_idx in range(self.backbone_hc_mult):
             key = self.key_projs[hc_idx](embeddings)

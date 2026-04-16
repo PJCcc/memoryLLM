@@ -1,0 +1,4 @@
+OpenClaw是一款在2025年底至2026年初迅速走红的开源AI智能体（AI Agent）框架。
+OpenClaw的核心口号是 “The AI that actually does things”（真正做事的AI）
+OpenClaw旨在将大语言模型从单纯的“聊天机器人”转变为能够自主执行复杂任务的“数字员工”
+OpenClaw支持工具调用

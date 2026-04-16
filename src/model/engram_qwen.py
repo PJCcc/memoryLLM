@@ -13,11 +13,22 @@ from .engram import Engram, EngramConfig
 
 
 SKIP_ENGRAM = True
+MEMORY_UPDATE_ENABLED = False
 
 
 def set_skip_engram(value: bool):
     global SKIP_ENGRAM
     SKIP_ENGRAM = value
+
+
+def set_memory_update_enabled(value: bool):
+    """Enable/disable Engram dynamic-memory writes during forward.
+
+    We keep this as a global toggle because the HF generate/forward stack doesn't
+    easily thread custom flags through every call site.
+    """
+    global MEMORY_UPDATE_ENABLED
+    MEMORY_UPDATE_ENABLED = bool(value)
 
 
 class EngramQwenModel(Qwen3Model):
@@ -109,7 +120,9 @@ class EngramQwenModel(Qwen3Model):
                 if not SKIP_ENGRAM and input_ids is not None:
                     hs_expanded = hidden_states.unsqueeze(2)  # [B, L, 1, D]
                     engram_out = self.engram_layers[str(i)](
-                        hidden_states=hs_expanded, input_ids=input_ids
+                        hidden_states=hs_expanded,
+                        input_ids=input_ids,
+                        memory_update_enabled=MEMORY_UPDATE_ENABLED,
                     )
                     hidden_states = hidden_states + engram_out.squeeze(2)
 

@@ -11,7 +11,7 @@ import math
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from model.engram import EngramConfig
-from model.engram_qwen import EngramQwenForCausalLM, set_skip_engram
+from model.engram_qwen import EngramQwenForCausalLM, set_skip_engram, set_memory_update_enabled
 
 
 def parse_int_list(value):
@@ -141,6 +141,33 @@ def build_qa_inputs(tokenizer, user_text, assistant_text, max_input_tokens, devi
     return input_ids, attention_mask, labels
 
 
+def build_continue_pretrain_inputs(tokenizer, text, max_input_tokens, device):
+    """Build a causal LM sample for continue pretraining from raw text (non-QA)."""
+    encoded = tokenizer(
+        text,
+        return_tensors="pt",
+        truncation=True,
+        max_length=max_input_tokens,
+    ).to(device)
+
+    input_ids = encoded.input_ids
+    attention_mask = encoded.attention_mask
+
+    # Ensure at least 2 tokens for stability on some kernels/models
+    if input_ids.shape[1] < 2:
+        eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else tokenizer.pad_token_id
+        if eos_id is None:
+            eos_id = 0
+        eos_token = torch.tensor([[eos_id]], device=device, dtype=input_ids.dtype)
+        input_ids = torch.cat([input_ids, eos_token], dim=1)
+        attention_mask = torch.cat([attention_mask, torch.ones_like(eos_token)], dim=1)
+
+    labels = input_ids.clone()
+    if tokenizer.pad_token_id is not None:
+        labels[input_ids == tokenizer.pad_token_id] = -100
+    return input_ids, attention_mask, labels
+
+
 def get_engram_state_dict(model):
     state_dict = model.state_dict()
     return {
@@ -218,14 +245,9 @@ def load_model_and_tokenizer(args, device):
 
 
 def _split_memorize_payload(model, tokenizer, device, args, payload: str, *, max_points: int = 30):
-    """Split a /memorize payload into multiple knowledge points.
+    """Split a /memorize payload into concise knowledge points for continue pretraining.
 
-    Goals:
-    - If the user already provided an explicit QA (Q:/A: or '||'), keep it as-is.
-    - If the payload is a blob of knowledge, split it into digestible points that can
-      each be turned into a (question, answer) training sample.
-
-    Returns: list[tuple[str, str]]
+    Returns: list[str]
     """
     import re
 
@@ -233,46 +255,65 @@ def _split_memorize_payload(model, tokenizer, device, args, payload: str, *, max
     if not s:
         return []
 
-    # Keep explicit QA formats intact (do not split)
+    # Keep explicit QA formats but convert to a single plain knowledge point.
     m = re.search(r"\bQ\s*:\s*(.+?)\s+\bA\s*:\s*(.+)$", s, flags=re.IGNORECASE | re.DOTALL)
     if m:
         q = m.group(1).strip()
         a = m.group(2).strip()
-        return [(q, a)] if (q and a) else []
+        return [f"问题：{q}\n答案：{a}"] if (q and a) else []
     if "||" in s:
         q, a = s.split("||", 1)
         q = q.strip()
         a = a.strip()
-        return [(q, a)] if (q and a) else []
+        return [f"问题：{q}\n答案：{a}"] if (q and a) else []
 
     split_messages = [
         {
             "role": "system",
             "content": (
-                "你是知识点拆分助手。"
-                "请把用户输入文本提炼为若干条可用于训练的问答对。"
-                "每条包含 question 和 answer 两个字段。"
-                "question 要简洁、明确，可直接提问。"
-                "answer 要准确、完整，且只包含对应问题的答案。"
-                "避免重复和过细碎片化。"
+                "你是“原子知识点拆分器”，目标是拆分而不是总结。"
+                "把输入文本拆成若干条“最小完整事实”，每条只表达一个事实。"
+                "严格执行以下规则："
+                "1) 一条知识点只能包含一个谓词/动作/判断，不能把多个事实合并到一条里；"
+                "2) 遇到“并、并且、且、同时、此外、另外、旨在、用于、从…转变为…”等连接结构时，优先拆分成多条；"
+                "3) 必须做“主语缺省恢复”：若分句省略主语（如“并且支持…/旨在…/可用于…”），要补回最近且最合适的明确实体主语；"
+                "4) 若输入是多个句子，必须先按句建立实体与主语链，再逐句拆分；后句若出现“其/它/该产品/该框架/该模型/该团队”或主语省略，需用前文已出现的明确实体名替换；"
+                "5) 若一个句子包含多个动作，拆分后每条都要补全必要上下文（时间、对象、范围），避免出现“支持长上下文”这类无主语悬空短句；"
+                "6) 每条都要主语明确、可独立理解；默认优先使用具体实体名，不要用“它/其/该框架/该模型/该公司”这类代词开头；"
+                "7) 保留关键术语、括号内容与引号原文，不要丢失信息；"
+                "8) 不要输出解释、标题、编号。"
                 f"最多输出 {max_points} 条。"
-                "只输出 JSON 数组，不要输出任何额外解释。"
-                "输出格式示例: "
-                '[{"question":"...","answer":"..."},{"question":"...","answer":"..."}]'
+                "输出必须是 JSON 字符串数组。"
+                "主语缺省恢复示例输入：Claude 4是Anthropic推出的大模型，并且支持长上下文，适用于复杂代码任务。"
+                "主语缺省恢复示例输出："
+                "["
+                "\"Claude 4是Anthropic推出的大模型\","
+                "\"Claude 4支持长上下文\","
+                "\"Claude 4适用于复杂代码任务\""
+                "]"
+                "多句补全示例输入：OpenClaw是一个开源AI Agent框架。其核心口号是“The AI that actually does things”。旨在把大语言模型从聊天机器人转变为数字员工。此外，还支持工具调用。"
+                "多句补全示例输出："
+                "["
+                "\"OpenClaw是一个开源AI Agent框架\","
+                "\"OpenClaw的核心口号是“The AI that actually does things”\","
+                "\"OpenClaw旨在把大语言模型从聊天机器人转变为数字员工\","
+                "\"OpenClaw支持工具调用\""
+                "]"
             ),
         },
         {
             "role": "user",
             "content": (
-                "请提炼以下文本并仅返回 JSON 数组（每个元素含 question/answer）:\n\n"
+                "请将以下文本拆分为原子知识点，并仅返回 JSON 数组（每个元素是一条知识点文本）:\n\n"
                 f"{s}"
             ),
         },
     ]
 
-    qa_pairs = []
+    points = []
     try:
         llm_output = generate_answer(model, tokenizer, device, args, split_messages).strip()
+        print(llm_output)
         parsed = None
         try:
             parsed = json.loads(llm_output)
@@ -283,79 +324,198 @@ def _split_memorize_payload(model, tokenizer, device, args, payload: str, *, max
 
         if isinstance(parsed, list):
             for item in parsed:
-                if isinstance(item, dict):
-                    q = str(item.get("question", "")).strip()
-                    a = str(item.get("answer", "")).strip()
-                    if q and a:
-                        qa_pairs.append((q, a))
-                    continue
                 if isinstance(item, str):
                     text = item.strip()
                     if text:
-                        qa_pairs.append(("这段内容的要点是什么？", text))
+                        points.append(text)
+                    continue
+                if isinstance(item, dict):
+                    text = str(item.get("knowledge", "")).strip()
+                    if text:
+                        points.append(text)
     except Exception as e:
-        print(f"[warn] LLM 提炼 QA 失败，回退规则切分: {e}")
+        print(f"[warn] LLM 提炼知识点失败，回退规则切分: {e}")
 
     # Fallback: if LLM output is empty/invalid, use simple rule-based split.
-    if not qa_pairs:
+    if not points:
         candidates = re.split(r"[\n；;。!?！？]+", s)
         for c in candidates:
             text = c.strip(" \t\r\n-•")
             if text:
-                qa_pairs.append(("这段内容的要点是什么？", text))
+                points.append(text)
 
     # Deduplicate while preserving order and cap by max_points.
     seen = set()
-    uniq_pairs = []
-    for q, a in qa_pairs:
-        key = (q, a)
-        if key not in seen:
+    uniq_points = []
+    for p in points:
+        key = p.strip()
+        if key and key not in seen:
             seen.add(key)
-            uniq_pairs.append((q, a))
-        if len(uniq_pairs) >= max_points:
+            uniq_points.append(key)
+        if len(uniq_points) >= max_points:
             break
-    
-    print(uniq_pairs)
-    return uniq_pairs if uniq_pairs else [("这段内容的要点是什么？", s)]
+
+    print(uniq_points)
+    return uniq_points if uniq_points else [s]
 
 
 def get_lr(current_step, total_steps, lr):
     return lr*(0.1 + 0.45*(1 + math.cos(math.pi * current_step / total_steps)))
 
-def update_engram_with_texts(model, tokenizer, device, args, trainable_params, texts):
-    """Update Engram with a list of text payloads.
+def _token_set_for_ctx(text: str, tokenizer, max_tokens: int = 256):
+    """Cheap context signature: Jaccard over token-id sets.
 
-    Each payload is parsed into (question, answer) and trained in chat format.
+    This avoids extra embedding models while still detecting topic shifts.
     """
-    if len(texts) == 0:
-        return
+    if not text:
+        return set()
+    ids = tokenizer(text, truncation=True, max_length=max_tokens).get("input_ids", [])
+    return set(int(i) for i in ids)
+
+
+def _jaccard(a: set, b: set) -> float:
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    union = len(a | b)
+    return inter / max(union, 1)
+
+
+def _grad_norm(params) -> float:
+    # L2 norm over grads; robust to missing grads.
+    total = 0.0
+    for p in params:
+        if p.grad is None:
+            continue
+        g = p.grad.detach()
+        if g.is_sparse:
+            g = g.coalesce().values()
+        total += float(g.float().pow(2).sum().item())
+    return math.sqrt(total)
+
+
+def _clear_optimizer_momentum(optimizer: torch.optim.Optimizer):
+    """Clear AdamW exp_avg/exp_avg_sq ("momentum") without changing weights."""
+    for group in optimizer.param_groups:
+        for p in group["params"]:
+            st = optimizer.state.get(p)
+            if not st:
+                continue
+            # Adam/AdamW buffers
+            if "exp_avg" in st and torch.is_tensor(st["exp_avg"]):
+                st["exp_avg"].zero_()
+            if "exp_avg_sq" in st and torch.is_tensor(st["exp_avg_sq"]):
+                st["exp_avg_sq"].zero_()
+            if "step" in st:
+                st["step"] = 0
+
+
+def update_engram_with_texts(model, samples, device, args, trainable_params, *, raw_texts=None):
+    """Update Engram with (potentially) continual samples, with Surprise-driven scheduling.
+
+    Implements:
+      A) Surprise-based sample weighting / step-size scheduling
+      B) Surprise-based context-switch detection -> weight decay bump + momentum reset
+      C) Surprise-triggered lightweight replay
+
+    Notes:
+      - Surprise proxy = ||grad_engram|| (after backward, before clipping)
+      - Context switch proxy = Jaccard similarity over token-id sets
+    """
+    from collections import deque
+    import random
+
     prev_skip_flag = args.skip_engram
+    # During /memorize updates we enable dynamic-memory writes.
     set_skip_engram(False)
-
-    qa_pairs = []
-    for t in texts:
-        # 1) Split payload into multiple knowledge points
-        qa_pairs.extend(_split_memorize_payload(model, tokenizer, device, args, t))
-
-    if not qa_pairs:
-        return model
-
-    samples = [
-        build_qa_inputs(tokenizer, q, a, args.max_input_tokens, device)
-        for (q, a) in qa_pairs
-    ]
+    prev_mem_write = False
+    try:
+        # If Engram has dynamic memory enabled, this allows online cache updates.
+        set_memory_update_enabled(True)
+        prev_mem_write = True
+    except Exception:
+        prev_mem_write = False
     model.train()
+
     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
     autocast_ctx = nullcontext() if "cuda" not in device else torch.cuda.amp.autocast(dtype=dtype)
     scaler = torch.cuda.amp.GradScaler(enabled=("cuda" in device and args.dtype == "float16"))
-    optimizer = torch.optim.AdamW(trainable_params, lr=args.learning_rate)
-    total_steps = max(args.steps, 1)
-    for step in range(total_steps):
-        lr = get_lr(step + 1, total_steps, args.learning_rate)
+
+    # Optimizer with explicit weight decay so we can bump it on context switches
+    optimizer = torch.optim.AdamW(
+        trainable_params,
+        lr=args.learning_rate,
+        weight_decay=args.weight_decay,
+        betas=(args.adam_beta1, args.adam_beta2),
+    )
+
+    # Replay buffer stores pre-built samples to avoid re-tokenization
+    replay_buf = deque(maxlen=args.replay_buffer_size)
+
+    # Surprise EMA baseline for ratio-based triggers
+    surprise_ema = None
+
+    # Context signature state
+    last_ctx_sig = None
+    ctx_decay_steps_left = 0
+
+    # Auto-stop / early stopping
+    # IMPORTANT: when --auto_stop is enabled and --max_steps is not provided,
+    # we should NOT silently fall back to --steps (which is often left at default=500).
+    # Use a generous default cap to avoid premature stop.
+    if args.max_steps is not None:
+        max_steps = int(args.max_steps)
+    else:
+        max_steps = int(args.auto_stop_default_max_steps) if bool(args.auto_stop) else int(max(args.steps, 1))
+    min_steps = int(args.min_steps)
+    patience = int(args.stop_patience)
+    no_improve = 0
+
+    # We'll keep a running EMA of loss for stability.
+    loss_ema = None
+
+    # If user didn't enable auto-stop, behave like fixed-step training.
+    auto_stop = bool(args.auto_stop)
+
+    # For cosine schedule we need a horizon; when auto_stop, we use max_steps as horizon.
+    total_steps = max_steps
+
+    step = 0
+    while step < max_steps:
+        # Base cosine LR schedule (existing)
+        base_lr = get_lr(step + 1, total_steps, args.learning_rate)
+
+        # Choose current sample (round-robin) + optional raw text for ctx signature
+        idx = step % len(samples)
+        input_ids, attention_mask, labels = samples[idx]
+        raw = None
+        if isinstance(raw_texts, list) and idx < len(raw_texts):
+            raw = raw_texts[idx]
+
+        # ---- B) context switch detection (cheap, before update) ----
+        if args.enable_context_switch and raw is not None:
+            cur_sig = _token_set_for_ctx(raw, args._tokenizer_for_ctx)
+            if last_ctx_sig is not None:
+                sim = _jaccard(last_ctx_sig, cur_sig)
+                if sim < args.ctx_switch_sim_threshold:
+                    # Topic switched: reset momentum & temporarily bump weight decay
+                    if args.ctx_reset_momentum:
+                        _clear_optimizer_momentum(optimizer)
+                    ctx_decay_steps_left = args.ctx_weight_decay_steps
+            last_ctx_sig = cur_sig
+
+        # Determine temporary weight decay
+        if ctx_decay_steps_left > 0:
+            wd = args.ctx_weight_decay
+            ctx_decay_steps_left -= 1
+        else:
+            wd = args.weight_decay
         for pg in optimizer.param_groups:
-            pg["lr"] = lr
-        sample = samples[step % len(samples)]
-        input_ids, attention_mask, labels = sample
+            pg["weight_decay"] = wd
+
+        # ---- A) main update with Surprise-driven LR scaling ----
         optimizer.zero_grad(set_to_none=True)
         with autocast_ctx:
             outputs = model(
@@ -365,14 +525,115 @@ def update_engram_with_texts(model, tokenizer, device, args, trainable_params, t
                 use_cache=False,
             )
             loss = outputs.loss
+
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
+
+        # Surprise proxy before clipping
+        s = _grad_norm(trainable_params)
+        if surprise_ema is None:
+            surprise_ema = s
+        else:
+            surprise_ema = args.surprise_ema_beta * surprise_ema + (1.0 - args.surprise_ema_beta) * s
+
+        ratio = s / max(surprise_ema, 1e-12)
+        # LR multiplier: smooth, clamped
+        lr_mult = min(args.surprise_lr_mult_max, max(args.surprise_lr_mult_min, ratio ** args.surprise_lr_power))
+        lr = base_lr * (lr_mult if args.enable_surprise_lr else 1.0)
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr
+
+        # Now clip and step
         torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
         scaler.step(optimizer)
         scaler.update()
-        if (step + 1) % args.log_interval == 0 or step == total_steps - 1:
-            print(f"step={step + 1}/{total_steps}, loss={loss.item():.6f}, lr={lr:.8f}")
+
+        # Add to replay buffer after a successful step
+        if args.enable_replay:
+            replay_buf.append((input_ids, attention_mask, labels))
+
+        # ---- C) Surprise-triggered replay (extra small steps) ----
+        replay_triggered = False
+        if args.enable_replay and len(replay_buf) >= args.replay_min_size:
+            # Trigger if ratio exceeds threshold (or absolute s threshold if provided)
+            if ratio >= args.replay_surprise_ratio or (args.replay_surprise_abs > 0 and s >= args.replay_surprise_abs):
+                replay_triggered = True
+                for _ in range(args.replay_k):
+                    r_input_ids, r_attention_mask, r_labels = random.choice(tuple(replay_buf))
+                    optimizer.zero_grad(set_to_none=True)
+                    with autocast_ctx:
+                        r_out = model(
+                            input_ids=r_input_ids,
+                            attention_mask=r_attention_mask,
+                            labels=r_labels,
+                            use_cache=False,
+                        )
+                        r_loss = r_out.loss
+                    scaler.scale(r_loss).backward()
+                    scaler.unscale_(optimizer)
+                    # replay uses smaller lr to reduce drift
+                    for pg in optimizer.param_groups:
+                        pg["lr"] = lr * args.replay_lr_mult
+                    torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
+
+        # Update loss EMA & check stop conditions
+        cur_loss = float(loss.item())
+        if loss_ema is None:
+            loss_ema = cur_loss
+        else:
+            loss_ema = args.loss_ema_beta * loss_ema + (1.0 - args.loss_ema_beta) * cur_loss
+
+        stop_reason = None
+        if auto_stop and (step + 1) >= min_steps:
+            # Condition 1: loss low enough
+            if args.stop_loss > 0 and loss_ema <= args.stop_loss:
+                stop_reason = f"loss_ema<=stop_loss ({loss_ema:.6f}<={args.stop_loss})"
+            # Condition 2: surprise ratio low enough (meaning grads are calm)
+            if stop_reason is None and args.stop_surprise_ratio > 0 and ratio <= args.stop_surprise_ratio:
+                no_improve += 1
+                if no_improve >= patience:
+                    stop_reason = (
+                        f"ratio<=stop_surprise_ratio for {patience} steps "
+                        f"(ratio={ratio:.3f}, thr={args.stop_surprise_ratio})"
+                    )
+            else:
+                # reset patience counter if ratio not low (or loss stop already triggered)
+                no_improve = 0
+
+        if (step + 1) % args.log_interval == 0 or step == max_steps - 1 or (stop_reason is not None):
+            print(
+                "step={}/{} loss={:.6f} loss_ema={:.6f} base_lr={:.3e} lr={:.3e} lr_mult={:.3f} "
+                "wd={:.3e} surprise={:.3e} ema={:.3e} ratio={:.3f} replay={}{}".format(
+                    step + 1,
+                    max_steps,
+                    cur_loss,
+                    float(loss_ema),
+                    float(base_lr),
+                    float(lr),
+                    float(lr_mult),
+                    float(wd),
+                    float(s),
+                    float(surprise_ema),
+                    float(ratio),
+                    "Y" if replay_triggered else "N",
+                    f" STOP[{stop_reason}]" if stop_reason else "",
+                )
+            )
+
+        if stop_reason is not None:
+            break
+
+        step += 1
+
     model.eval()
+    # Disable dynamic-memory writes after memorize finishes.
+    if prev_mem_write:
+        try:
+            set_memory_update_enabled(False)
+        except Exception:
+            pass
     set_skip_engram(prev_skip_flag)
     return model
 
@@ -391,7 +652,7 @@ def generate_answer(model, tokenizer, device, args, messages):
         "max_new_tokens": args.max_new_tokens,
         "pad_token_id": tokenizer.pad_token_id,
         "eos_token_id": tokenizer.eos_token_id,
-        "repetition_penalty": args.repetition_penalty,
+        # "repetition_penalty": args.repetition_penalty,
     }
     if args.temperature > 0:
         generation_kwargs.update(
@@ -428,27 +689,87 @@ def main():
     parser.add_argument("--history_turns", type=int, default=4)
     parser.add_argument("--max_input_tokens", type=int, default=2048)
     parser.add_argument("--max_new_tokens", type=int, default=512)
-    parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--top_p", type=float, default=0.9)
-    parser.add_argument("--repetition_penalty", type=float, default=1.05)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top_p", type=float, default=1.0)
+    # parser.add_argument("--repetition_penalty", type=float, default=1.05)
     parser.add_argument("--memorize_text", type=str, default="")
-    parser.add_argument("--memorize_file", type=str, default="")
-    parser.add_argument("--steps", type=int, default=500)
-    parser.add_argument("--learning_rate", type=float, default=5e-4)
+    parser.add_argument("--memorize_file", type=str, default="memorize_file.txt")
+    # Training control
+    parser.add_argument("--steps", type=int, default=500, help="固定训练步数（当未启用 --auto_stop 时使用）")
+    parser.add_argument("--auto_stop", action="store_true", help="启用自停止：满足 loss/surprise 条件则提前结束")
+    parser.add_argument(
+        "--max_steps",
+        type=int,
+        default=None,
+        help=(
+            "auto_stop 模式下的最大步数上限；不设置则使用 --auto_stop_default_max_steps。"
+        ),
+    )
+    parser.add_argument(
+        "--auto_stop_default_max_steps",
+        type=int,
+        default=10000,
+        help="当启用 --auto_stop 且未显式设置 --max_steps 时使用的默认最大步数上限",
+    )
+    parser.add_argument("--min_steps", type=int, default=200, help="auto_stop 模式下至少训练这么多步")
+    parser.add_argument("--stop_loss", type=float, default=0.0, help="loss_ema 低于该阈值则停止；0 表示禁用")
+    parser.add_argument("--stop_surprise_ratio", type=float, default=0.8, help="ratio(s/ema) 低于该阈值连续多步则停止；0 表示禁用")
+    parser.add_argument("--stop_patience", type=int, default=20, help="surprise_ratio 停止条件的连续步数")
+    parser.add_argument("--loss_ema_beta", type=float, default=0.98, help="loss EMA 平滑系数")
+
+    parser.add_argument("--learning_rate", type=float, default=1e-3)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--log_interval", type=int, default=10)
     parser.add_argument("--auto_save_on_memorize", action="store_true")
     parser.add_argument("--save_name", type=str, default="engram_updated.pth")
+
+    # --- Surprise-driven continual update knobs ---
+    parser.add_argument("--enable_surprise_lr", action="store_true", help="A) Surprise驱动的LR缩放")
+    parser.add_argument("--surprise_ema_beta", type=float, default=0.98, help="Surprise EMA 平滑系数")
+    parser.add_argument("--surprise_lr_power", type=float, default=1.0, help="lr_mult = clamp((s/ema)^power)")
+    parser.add_argument("--surprise_lr_mult_min", type=float, default=0.5)
+    parser.add_argument("--surprise_lr_mult_max", type=float, default=2.0)
+
+    parser.add_argument("--enable_context_switch", action="store_true", help="B) 启用上下文切换检测")
+    parser.add_argument("--ctx_switch_sim_threshold", type=float, default=0.08, help="Jaccard相似度低于该阈值视为切换")
+    parser.add_argument("--ctx_reset_momentum", action="store_false", help="切换时清空Adam动量")
+    parser.add_argument("--weight_decay", type=float, default=0.0, help="默认AdamW weight_decay")
+    parser.add_argument("--ctx_weight_decay", type=float, default=0.01, help="切换后临时提高的weight_decay")
+    parser.add_argument("--ctx_weight_decay_steps", type=int, default=20, help="weight_decay bump 持续步数")
+    parser.add_argument("--adam_beta1", type=float, default=0.9)
+    parser.add_argument("--adam_beta2", type=float, default=0.999)
+
+    parser.add_argument("--enable_replay", action="store_true", help="C) Surprise触发replay")
+    parser.add_argument("--replay_buffer_size", type=int, default=128)
+    parser.add_argument("--replay_min_size", type=int, default=16)
+    parser.add_argument("--replay_surprise_ratio", type=float, default=1.6, help="(s/ema)超过该阈值触发")
+    parser.add_argument("--replay_surprise_abs", type=float, default=0.0, help="绝对surprise阈值(可选)，0表示不用")
+    parser.add_argument("--replay_k", type=int, default=2, help="每次触发额外回放步数")
+    parser.add_argument("--replay_lr_mult", type=float, default=0.5, help="replay时lr=当前lr*该系数")
+
     args = parser.parse_args()
 
     device = args.device
     model, tokenizer = load_model_and_tokenizer(args, device)
+    # expose tokenizer for context-switch signature (no extra model needed)
+    args._tokenizer_for_ctx = tokenizer
     trainable_params = prepare_trainable_engram_params(model)
 
     startup_texts = load_memorize_texts(args)
     if len(startup_texts) > 0:
         print(f"启动时加载待记忆样本数: {len(startup_texts)}")
-        model = update_engram_with_texts(model, tokenizer, device, args, trainable_params, startup_texts)
+        samples = [
+                build_continue_pretrain_inputs(tokenizer, p, args.max_input_tokens, device)
+                for p in startup_texts
+            ]
+        model = update_engram_with_texts(
+            model,
+            samples,
+            device,
+            args,
+            trainable_params,
+            raw_texts=startup_texts,
+        )
         if args.auto_save_on_memorize:
             save_path = args.engram_weight_path if args.engram_weight_path else args.save_name
             save_engram_weights(model, save_path)
@@ -473,7 +794,30 @@ def main():
                 print("请在 /memorize 后输入需要记忆的文本。\n")
                 continue
             print("开始增量记忆...")
-            model = update_engram_with_texts(model, tokenizer, device, args, trainable_params, [text])
+
+            clean_texts = [text]
+
+            split_points = []
+            for t in clean_texts:
+                split_points.extend(_split_memorize_payload(model, tokenizer, device, args, t))
+            split_points = [p.strip() for p in split_points if isinstance(p, str) and p.strip()]
+            if not split_points:
+                print("未提取到可训练的知识点，跳过。\n")
+                continue
+
+            samples = [
+                build_continue_pretrain_inputs(tokenizer, p, args.max_input_tokens, device)
+                for p in split_points
+            ]
+
+            model = update_engram_with_texts(
+                model,
+                samples,
+                device,
+                args,
+                trainable_params,
+                raw_texts=split_points,
+            )
             if args.auto_save_on_memorize:
                 save_path = args.engram_weight_path if args.engram_weight_path else args.save_name
                 save_engram_weights(model, save_path)
