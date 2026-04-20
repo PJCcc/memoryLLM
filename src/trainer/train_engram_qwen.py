@@ -1,8 +1,10 @@
 import sys
 import os
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import hashlib
+import time
 
-from memory.engram import EngramConfig, set_global_step
+from model.engram import EngramConfig, set_global_step
 from model.engram_qwen import EngramQwenForCausalLM, set_skip_engram
 from dataclasses import dataclass, field
 import logging
@@ -21,7 +23,7 @@ from transformers import DataCollatorForLanguageModeling
 from transformers.integrations import deepspeed
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from accelerate.utils import DistributedType
-from datasets import load_dataset, Dataset
+from datasets import load_dataset, load_from_disk, Dataset
 
 from transformers import TrainerCallback
 
@@ -328,7 +330,9 @@ def train():
             if "value_proj" in name:
                 torch.nn.init.zeros_(param)
 
-    model.enable_input_require_grads()
+    if training_args.gradient_checkpointing:
+        # Needed for checkpointing when most base params are frozen.
+        model.enable_input_require_grads()
 
     if training_args.use_lora:
         lora_config = LoraConfig(
@@ -345,8 +349,6 @@ def train():
             )
         model = get_peft_model(model, lora_config)
         model.print_trainable_parameters()
-        if training_args.gradient_checkpointing:
-            model.enable_input_require_grads()
 
     # --- 3. Setup Data Pipeline ---
     rank0_print("Setting up data pipeline...")
@@ -360,19 +362,19 @@ def train():
     )
 
     # Filter base
-    rank0_print("Filtering dataset for language='en' and domain='biomedical'...")
-    ds = ds.filter(
-        lambda x: x.get("language") == "en" and x.get("domain") == "biomedical"
-    )
+    # rank0_print("Filtering dataset for language='en' and domain='biomedical'...")
+    # ds = ds.filter(
+    #     lambda x: x.get("language") == "en" and x.get("domain") == "biomedical"
+    # )
 
     # Split train/eval by score
-    rank0_print("Splitting by educational_score: Train (>4.0), Eval (<4.0)...")
+    rank0_print("Splitting by score...")
     
-    # Train: > 4.0
-    train_dataset = ds.filter(lambda x: x.get("educational_score", 0) > 4.0)
+    # Train: > 0.6
+    train_dataset = ds.filter(lambda x: x.get("score", 0) > 0.65)
 
-    # Eval: < 4.0 (sample 200)
-    eval_candidates = ds.filter(lambda x: x.get("educational_score", 0) < 4.0)
+    # Eval: < 0.6 (sample 200)
+    eval_candidates = ds.filter(lambda x: x.get("score", 0) < 0.65)
     
     # Validation info
     rank0_print(f"Total High Quality (Train) samples: {len(train_dataset)}")
