@@ -107,22 +107,30 @@ python infer_engram_qwen.py \
 - `--enable_context_switch`：启用上下文切换检测
 - `--enable_replay`：启用 Surprise 触发回放
 
-## 下一步规划（多模态 Engram）
+## 下一步规划（多模态 Engram：Region × Text N-gram 对齐）
 
-目标：在现有仅文本可`memorize`的基础上，扩展到多模态 Engram。  
-核心路径：
+目标：在现有仅文本可 `/memorize` 的基础上，把图像信息以“**区域记忆（Region Memory）**”的形式注入，并在 Engram 层让 **视觉 region** 与 **文本 N-gram 记忆** 在同一语义空间对齐，从而实现：
 
-- 图像 -> SAM 切分 K 个区域
-- 每个区域提取语义向量
-- 文本生成时，在 Engram 层用文本 hidden 作为 query 检索 region memory，并注入 LLM residual 流
+- **生成时可按文本上下文检索视觉证据**（例如“图里左边那只猫是什么颜色？”）
+- **区域 ↔ 词/短语 的可控绑定**（例如 region 与“红色雨伞/stop sign/药品名称”等短语对齐）
+- 不把视觉硬塞进 N-gram 哈希 ID 空间（避免污染文本记忆与哈希冲突）
 
-### 1) 模块分解（4 个独立组件）
+核心思路：
 
-#### A. RegionTokenizer（SAM）
+1) 文本侧依旧使用 Engram 的 hashed N-gram lookup，得到 token 位置的 memory 向量 `e_t`。
+2) 图像侧构建一个“可检索的 region bank”（keys/values），得到 `K` 个 region 表征。
+3) 在 Engram 注入层，引入一个 **对齐/检索门控**：让 token 的隐藏态 `h_t`（或 `e_t`）作为 query，同时对 **文本 memory** 与 **视觉 region memory** 进行竞争/融合。
+4) 训练时加入显式的 **跨模态对齐损失**（contrastive / matching），把“某些 N-gram（短语）”与“某些 region”绑定。
+
+---
+
+### 1) 模块分解（建议 5 个组件，而不是 4 个）
+
+#### A. RegionTokenizer（SAM / SAM2）
 
 - 输入：`image`
 - 输出：`masks / boxes / scores`（K 个 region）
-- 方案：使用 SAM / SAM2 自动分割（无 prompt 或 grid prompt）
+- 方案：SAM / SAM2 自动分割（无 prompt 或 grid prompt）
 - 约束：`topK=32/64`（按 mask area、score、NMS 去重）
 - 建议输出结构：
 
@@ -132,34 +140,199 @@ regions = [{"mask": mask, "bbox": bbox, "score": score}] * K
 
 说明：该模块只负责“切块”，不负责语义编码。
 
-#### B. RegionEncoder（语义特征）
+#### B. RegionEncoder（视觉语义特征）
 
 - 输入：`image + regions`
 - 输出：每个 region 一个向量 `f_k`
-- 推荐先做简单版本：对每个 bbox crop（可选 mask 抠图）使用 CLIP/SigLIP/ViT 提取 pooled feature
-- 后续可升级：整图单次 backbone + ROI pooling（降低重复计算）
-- 向量形状：`F in R^{K x d_v}`
+- 起步版本：对每个 bbox crop（可选 mask 抠图）用 CLIP/SigLIP/ViT 提取 pooled feature
+- 高效版本：整图单次 backbone + ROI pooling（避免 K 次重复前向）
+- 向量形状：`F ∈ R^{K×d_v}`
 
-#### C. Projector（对齐到 LLM/Engram 空间）
+#### C. TextSpan / N-gram Extractor（文本短语侧：用于“对齐监督”）
 
-- 作用：将视觉向量投影到 Engram 注入维度
-- 两种落点：
-<!-- - `d_v -> head_dim`（更贴近注意力头） -->
-- `d_v -> hidden_size`
-- 推荐起步：
-- `z_k = W_proj f_k`，`z_k in R^{hidden_size}`
+> 注意：Engram 本身在推理时是“按 suffix N-gram hash 查表”，但跨模态对齐训练往往需要一个更明确的“短语/跨度”对象。
 
-#### D. Engram Visual Memory Adapter（写入/读取桥）
+- 输入：文本 token 序列
+- 输出：候选文本跨度集合 `S = {(i,j)}`（可来自：名词短语、实体、或全部 2-5 gram 滑窗）
+- 对每个跨度得到一个“跨度向量” `g_s`（可选方案）：
+  - 方案1（最快）：平均池化对应 token hidden `h_{i..j}`
+  - 方案2（更贴近 Engram）：聚合对应位置的 Engram 记忆向量 `e_{i..j}`
 
-关键点：现有 dynamic memory 以 `dict[int -> vec]` 为主，适合按 id 读写，不适合 query 检索。  
-建议新增独立视觉 memory（不要硬塞进 ngram hash id 空间）。
+#### D. Projectors（统一到 Engram/LLM 的对齐空间）
 
-Memory store（每个样本/会话）建议包含：
+- 视觉投影：`k_k = Wk_v f_k`，`v_k = Wv_v f_k`
+- 文本投影：`q_t = Wq h_t` 或 `q_t = Wq e_t`
+- 建议维度：`d_align`（比如 256/512），不要硬绑 `hidden_size`，便于做对齐损失与检索。
 
-- `keys: k_k in R^{d_key}`（如 `k_k = Wk f_k`）
-- `values: v_k in R^{hidden_size}`（如 `v_k = Wv f_k` 或直接 `z_k`）
-- `meta: bbox/mask_id`（可选，用于可解释性）
+#### E. Multimodal Engram Adapter（在 Engram 层做“语义对齐 + 检索融合”）
 
+**Region Memory Store（每个样本/会话）**：
+
+- `keys: K ∈ R^{K×d_align}`（来自 region encoder + projector）
+- `values: V ∈ R^{K×d_model}`（用于注入 residual 流）
+- `meta: bbox/mask_id/score`（可选，用于可解释性）
+
+**推理时（token 位置 t）**：
+
+1) 计算查询 `q_t`（来自 `h_t` 或 `e_t`）。
+2) 对视觉 region 做检索：
+
+```text
+attn_t = softmax(q_t · K^T / sqrt(d_align))
+vis_t  = attn_t · V
+```
+
+3) 与文本 Engram 输出 `txt_t` 做门控融合（两种推荐方式）：
+
+- 方式1：两路 gate（更可控）
+  - `y_t = h_t + α_t * txt_t + β_t * vis_t`
+- 方式2：竞争式 gate（避免两路都开太大）
+  - `α_t, β_t = softmax([s_txt, s_vis])`
+  - `y_t = h_t + α_t * txt_t + β_t * vis_t`
+
+其中 `s_txt`、`s_vis` 可以用 `q_t` 与各自 key 的相似度统计量来构建（例如 max/mean top-p）。
+
+---
+
+### 2) 训练目标（把“对齐”显式写进优化目标）
+
+仅靠 LM loss 很难学到稳定的 region↔短语绑定，建议增加一个跨模态对齐损失：
+
+#### (a) Span-to-Region 对比学习（推荐起步）
+
+- 正样本：由数据集提供（caption grounding/region phrase）或弱监督构造（见下）
+- 损失：InfoNCE / CLIP-style contrastive
+
+```text
+L_align = - log exp(sim(g_s, k_{pos})/τ) / Σ_k exp(sim(g_s, k_k)/τ)
+```
+
+其中 `g_s` 是文本跨度向量，`k_k` 是 region key。
+
+#### (b) 检索一致性（让“被检索到的 region”真的帮助生成）
+
+在需要视觉证据的 token 上（例如颜色、数量、方位等），鼓励 `β_t` 变大，或让带 `vis_t` 的分支生成概率更高。
+
+---
+
+### 3) 弱监督/数据构造建议（没有 grounding 标注也能先跑起来）
+
+- **合成问答**：对一张图生成多条问答（颜色/数量/位置/物体），把回答词作为训练监督；正 region 用“注意力 + 语言提示”自举。
+- **短语挖掘**：caption 里抽名词短语（NP）当 span；region 用 CLIP 相似度与 NP 进行 pseudo match。
+- **hard negative**：同一图内相似 region 互为负样本，提升区分能力。
+
+---
+
+### 4) 关键约束与经验（避免踩坑）
+
+- 不要把视觉写入 hashed N-gram table：视觉是“按 query 检索”，文本表是“按 deterministic hash 检索”，两者机制不同。
+- 视觉 region bank 建议做“会话级/样本级”短期记忆；文本 Engram table 是跨样本的长期记忆。
+- gate 建议默认保守（尤其在在线 memorize 场景），避免视觉噪声污染生成。
+- 先把任务限定在：VQA/grounding/指代消解/长文本图文对齐；不要一上来追求通用多模态对话。
+
+
+## 下一步规划（在环境反馈中持续学习：Feedback-driven Memory / TTA）
+
+目标：让模型在真实交互或环境闭环（用户纠错、工具执行结果、任务成败）中**持续更新记忆模块**，实现“用反馈写记忆、用记忆改行为”，同时尽量保证：
+
+- 主干 LLM 尽量冻结（或极小幅 LoRA），把可塑性集中在 Engram/Adapter 上
+- 写入是**可撤销/可版本化**的（避免把错答案写死）
+- 在线更新的计算与风险可控（小步、可停止、可回放）
+
+---
+
+### 1) 反馈类型与写入粒度（先把信号分清）
+
+把环境反馈划分为三类，分别决定“写什么、写到哪里、怎么训练”：
+
+1) **显式监督**：用户给了正确答案/纠错，或有 gold label。
+   - 写入：`(query, answer)` + 关键证据/解释
+   - 训练：监督式（SFT-style）+ 对齐/检索一致性
+
+2) **工具/环境结果**：例如代码运行通过/失败、检索结果命中、API 返回。
+   - 写入：`(state, action, outcome)` 的摘要；把“成功轨迹”抽成可复用的短模板
+   - 训练：偏好优化（DPO/RLHF 简化版）或 outcome-weighted LM loss
+
+3) **弱反馈/偏好**：用户说“更像/不对/太啰嗦”。
+   - 写入：偏好约束（风格/格式）通常不要写入长期知识表，可写入短期会话记忆或偏好配置
+
+---
+
+### 2) 数据结构：把 Engram 写入做成“事件溯源 + 可回滚”
+
+建议把一次在线学习记录成一个 event：
+
+```text
+MemoryEvent {
+  id, timestamp,
+  context_hash,
+  input: (prompt/query),
+  target: (answer/label/outcome),
+  evidence: (tool logs / citations / user correction),
+  type: [correction|success|failure|preference],
+  weight: scalar,
+  version: v
+}
+```
+
+实现上可以：
+- 维护一个 `event log`（可持久化），并把 event 映射成写入样本
+- Engram 权重按 version 产出 checkpoint：出问题能回滚
+
+---
+
+### 3) 写入策略：Surprise + 反馈权重 + 反脏写入门槛
+
+你已有 Surprise-driven 的方向，这里建议补齐 3 个门槛：
+
+1) **可信度门槛**：只有当反馈可信（显式纠错 / 可验证工具结果）才允许高 LR 写入。
+2) **一致性门槛**：同一事实至少出现 N 次或来自多个来源才进入长期记忆；否则进短期缓存。
+3) **冲突门槛**：检测到与旧知识冲突时，不覆盖旧槽位，写入“UPDATE/DEPRECATE”版本并保留旧值。
+
+权重建议：
+- 显式纠错 > 工具验证成功 > 工具失败（负样本） > 弱偏好
+
+---
+
+### 4) 训练目标：让“反馈驱动的更新”真的改善行为
+
+最小可行（强烈建议先做这个）：
+
+- **(a) 纠错监督**：给定 `query`，目标输出纠正后的 `answer`。
+- **(b) 失败惩罚**：对已知错误答案降低概率（可以用对比式：正确 vs 错误）。
+- **(c) 检索一致性**：当 Engram/视觉/工具证据可用时，鼓励 gate 打开并提升正确 token 的 logprob。
+
+可选进阶：
+- **Outcome-weighted loss**：把成功轨迹样本按 reward 加权，失败轨迹按负权或作为 hard negative。
+- **Pairwise preference（简化 DPO）**：同一 query 有两个回答（win/lose），只训练 Engram 让 win 更可能。
+
+---
+
+### 5) 在线更新流程（推理时的闭环）
+
+建议的闭环管线：
+
+1) 推理：模型输出 `answer`，并同时记录：Engram 命中统计、gate 值、关键 n-gram/span。
+2) 执行/验证：
+   - 工具任务：运行/检索/调用 API
+   - 交互任务：用户纠错或确认
+3) 生成训练样本：把 (query, answer_correct, evidence) 编译成多视角模板（不同问法）。
+4) 决策写入：基于 Surprise + 反馈类型 + 门槛，决定：
+   - 写短期 cache / 写长期 Engram / 仅记录不训练
+5) 小步更新：只更新 Engram 相关参数（必要时加 adapter），`max_steps` 很小（例如 1-20）。
+6) 回放：从 event log 抽取少量“旧重要样本”做 replay，抑制漂移。
+7) 评估：即时跑一小套回归测试（命中率 + 副作用），不过关就自动回滚。
+
+---
+
+### 6) 与多模态 Engram 的联动（环境反馈也能监督对齐）
+
+当反馈来自“看图做事/工具验证”时，可以把它同时转成：
+
+- 文本侧：哪些 span/N-gram 与正确答案相关（写入或强化 gate）
+- 视觉侧：哪些 region 与 span 对齐（作为正样本做 contrastive）
+
+这能把你的“region ↔ n-gram 语义对齐”从离线训练扩展到在线自举。
 
 
 ## 注意事项
