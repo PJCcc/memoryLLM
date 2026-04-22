@@ -15,7 +15,7 @@ DATA_CONFIG="default"
 MODEL="/app/weights/Qwen3-4B"
 # Use the checkpoint as the starting model to apply new LR
 
-DS_CONFIG_PATH="ds_config_zero2.json"
+DS_CONFIG_PATH="ds_config_zero3.json"
 USE_LORA=False
 Q_LORA=False
 OUTPUT_DIR="checkpoints"
@@ -24,14 +24,14 @@ ENGRAM_SOFT_CONSTRAINT_STEPS=0
 ENGRAM_VOCAB_SIZE="20000 2000"
 ENGRAM_LAYER_IDS="0 1 3 5 7 9 11 13"
 VISIBLE_GPUS=0,1,2,3
-TRAINING_PROFILE="${TRAINING_PROFILE:-speed}"  # conservative | speed
+TRAINING_PROFILE="${TRAINING_PROFILE:-conservative}"  # conservative | speed
 
 # Profile presets for memory/speed trade-off.
 if [ "$TRAINING_PROFILE" = "conservative" ]; then
     MODEL_MAX_LENGTH=2048
     PER_DEVICE_TRAIN_BATCH_SIZE=1
     PER_DEVICE_EVAL_BATCH_SIZE=1
-    GRADIENT_ACCUMULATION_STEPS=16
+    GRADIENT_ACCUMULATION_STEPS=8
     SAVE_STEPS=1000
     EVAL_STEPS=2000
     GRADIENT_CHECKPOINTING_FLAG="--gradient_checkpointing"

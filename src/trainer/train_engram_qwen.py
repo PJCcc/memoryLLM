@@ -71,7 +71,7 @@ class TrainingArguments(transformers.TrainingArguments):
     )
     use_lora: bool = False
     use_swanlab: bool = field(default=True, metadata={"help": "Whether to log metrics to SwanLab."})
-    swanlab_project: str = field(default="memoryLLM-biomedical", metadata={"help": "SwanLab project name."})
+    swanlab_project: str = field(default="memoryLLM-fineweb-edu", metadata={"help": "SwanLab project name."})
     swanlab_run_name: Optional[str] = field(default=None, metadata={"help": "Optional SwanLab run name."})
 
 
@@ -258,6 +258,8 @@ def train():
     device_map = None
     world_size = int(os.environ.get("WORLD_SIZE", 1))
     ddp = world_size != 1
+    preprocess_num_proc = 1 if ddp else min(8, os.cpu_count() or 1)
+    rank0_print(f"Dataset map num_proc={preprocess_num_proc} (world_size={world_size})")
     if lora_args.q_lora:
         device_map = {"": int(os.environ.get("LOCAL_RANK") or 0)} if ddp else "auto"
         if len(training_args.fsdp) > 0 or deepspeed.is_deepspeed_zero3_enabled():
@@ -402,16 +404,16 @@ def train():
 
     with training_args.main_process_first(desc="dataset map tokenization"):
         train_dataset = train_dataset.map(
-            tokenize_function, 
-            batched=True, 
+            tokenize_function,
+            batched=True,
             remove_columns=train_dataset.column_names,
-            num_proc=32  # Speed up with multiprocessing
+            num_proc=preprocess_num_proc,
         )
         eval_dataset = eval_dataset.map(
-            tokenize_function, 
-            batched=True, 
+            tokenize_function,
+            batched=True,
             remove_columns=eval_dataset.column_names,
-            num_proc=32  # Speed up with multiprocessing
+            num_proc=preprocess_num_proc,
         )
 
     data_collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
