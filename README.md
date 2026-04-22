@@ -45,6 +45,7 @@ memoryLLM/
 - 基座模型目录（如 Qwen 权重）
 - 可选的 Engram checkpoint（`.pth` 或 `.safetensors`）
 - 训练数据（如 parquet/json 等）
+- 当前训练数据集：`opencsg/chinese-fineweb-edu-v2`
 
 仓库中脚本默认写的是示例路径（如 `/app/...`），你需要改成自己的本地路径。
 
@@ -57,10 +58,10 @@ memoryLLM/
 
 ```bash
 cd memoryLLM/src/trainer
-bash train_biomedical.sh
+bash train_engram_qwen.sh
 ```
 
-你通常需要先修改 `train_biomedical.sh` 里的以下变量：
+你通常需要先修改 `train_engram_qwen.sh` 里的以下变量：
 
 - `DATA_PATH`
 - `MODEL`
@@ -143,8 +144,8 @@ regions = [{"mask": mask, "bbox": bbox, "score": score}] * K
 
 - 作用：将视觉向量投影到 Engram 注入维度
 - 两种落点：
-- `d_v -> head_dim`（更贴近注意力头）
-- `d_v -> hidden_size`（建议先做，最直观）
+<!-- - `d_v -> head_dim`（更贴近注意力头） -->
+- `d_v -> hidden_size`
 - 推荐起步：
 - `z_k = W_proj f_k`，`z_k in R^{hidden_size}`
 
