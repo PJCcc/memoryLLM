@@ -97,8 +97,8 @@ python infer_engram_qwen.py \
 用户: OpenClaw 支持什么？
 ```
 
-## 常用参数说明（推理脚本）
-
+推理脚本常用参数说明：
+```text
 - `--engram_vocab_size`：Engram 词表大小（可逗号分隔多层配置）
 - `--engram_layer_ids`：注入层编号（逗号分隔）
 - `--skip_engram`：跳过 Engram 注入（用于对照）
@@ -106,6 +106,7 @@ python infer_engram_qwen.py \
 - `--enable_surprise_lr`：启用 Surprise 驱动学习率
 - `--enable_context_switch`：启用上下文切换检测
 - `--enable_replay`：启用 Surprise 触发回放
+```
 
 ## 正在进行中（多模态 Engram：Region × Text N-gram 对齐）
 
