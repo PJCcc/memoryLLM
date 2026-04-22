@@ -125,7 +125,7 @@ python infer_engram_qwen.py \
 
 ---
 
-### 1) 模块分解（建议 5 个组件，而不是 4 个）
+### 1) 模块分解
 
 #### A. RegionTokenizer（SAM / SAM2）
 
