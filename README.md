@@ -107,7 +107,7 @@ python infer_engram_qwen.py \
 - `--enable_context_switch`：启用上下文切换检测
 - `--enable_replay`：启用 Surprise 触发回放
 
-## 下一步规划（多模态 Engram：Region × Text N-gram 对齐）
+## 正在进行中（多模态 Engram：Region × Text N-gram 对齐）
 
 目标：在现有仅文本可 `/memorize` 的基础上，把图像信息以“**区域记忆（Region Memory）**”的形式注入，并在 Engram 层让 **视觉 region** 与 **文本 N-gram 记忆** 在同一语义空间对齐，从而实现：
 
