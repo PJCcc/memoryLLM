@@ -15,6 +15,7 @@
 - 记忆参数独立更新：可只训练 `engram` 相关参数。
 - 在线 `/memorize`：交互式推理时直接注入新知识。
 - Surprise 机制：支持 Surprise-LR、上下文切换检测、轻量 replay。
+- **反馈驱动学习 (SRT + SD-Zero)**：在 `/correct`、`/verify` 上跑 Phase 1 SRT，在 `/memorize` 上跑 Phase 2 on-policy self-distillation，把用户纠错 / 批量入库都变成 dense token 级监督，仍然只更新 Engram 参数。
 - 可选 DeepSpeed 训练与 checkpoint 持久化策略。
 
 ## 仓库结构
@@ -27,7 +28,8 @@ memoryLLM/
 │  ├─ dataset/                     # 数据集加载逻辑
 │  ├─ model/                       # Engram 相关模型实现
 │  ├─ scripts/
-│  │  └─ infer_engram_qwen.py      # 推理 + 在线记忆主入口
+│  │  ├─ infer_engram_qwen.py      # 推理 + 在线记忆主入口
+│  │  └─ srt_engram_qwen.py        # 进阶入口：SRT (/correct, /verify) + SD-Zero Phase 2 (/memorize)
 │  └─ trainer/
 │     ├─ train_biomedical.py       # 训练脚本（DeepSpeed）
 │     └─ train_biomedical.sh       # 训练命令示例
@@ -107,6 +109,110 @@ python infer_engram_qwen.py \
 - `--enable_context_switch`：启用上下文切换检测
 - `--enable_replay`：启用 Surprise 触发回放
 ```
+
+> 进阶入口：`srt_engram_qwen.py` 在 `infer_engram_qwen.py` 之上新增 `/correct` / `/verify` 主动反馈通道，并把 `/memorize` 升级为 SD-Zero Phase 2 自蒸馏路径。详见下文「反馈驱动学习：SRT + SD-Zero」。
+
+## 反馈驱动学习：SRT + SD-Zero
+
+> 论文参考：[Self-Distillation Zero (SD-Zero), arXiv:2604.12002](https://arxiv.org/abs/2604.12002)
+
+`infer_engram_qwen.py` 只能 `/memorize` 写入"裸事实"。为了把"用户/工具反馈"也变成可训练信号，我们在 `src/scripts/srt_engram_qwen.py` 实现了 SD-Zero 的两个阶段，**仍然只更新 Engram 参数**：
+
+- **Phase 1 — Self-Revision Training (SRT)**：把"模型回答 + 二元奖励"当上下文，让同一模型当 reviser 生成纠错答案 `y_revised`，对 student 同时上 `L_revision`（条件 `(x, y_init, P_r)` → `y_revised`）和 `L_generation`（条件 `x` → `y_revised`）两路 cross-entropy。
+- **Phase 2 — On-policy Self-Distillation**：teacher 用强条件 `(q, y_init, P_r)` 跑 forward 得到 `y_revised` 各 token 的密集分布；student 仅条件 `q`；最小化 `KL(p_T || p_S)` 在 `y_revised` 各 token 上，把 reviser 能力蒸回 generator。
+
+reviser 提示语固定（论文 Eq.1）：
+
+| reward | `P_r` |
+|---|---|
+| `r=0` (incorrect) | `"Wait, this response is not correct, let me start over."` |
+| `r=1` (correct)   | `"Let me rephrase the above solution."` |
+
+### 1) 数据通道与触发对照
+
+| 通道 | 命令 | 反馈来源 | 训练目标 | 适用场景 |
+|---|---|---|---|---|
+| 主动纠错 | `/correct <gold>` 或 `/correct <q> ||| <gold>` | 用户显式 gold | Phase 1 (CE) | 单条强监督，模型答错时立即修 |
+| 主动确认 | `/verify`（需 `--rephrase_on_correct`） | 用户确认 | Phase 1 rephrase (CE) | 答对时强化 / 缩短回复 |
+| 批量入库 | `/memorize <text>` | 用户/工具批文本 | continue-pretrain + (`--memorize_distill`) Phase 2 (KL) | 大段知识灌库 |
+
+### 2) `/memorize` 新流程（Phase 2 路径）
+
+```text
+/memorize <text>
+  ├─ 1) _split_memorize_payload  ──> N 条原子事实
+  ├─ 2) (默认) continue-pretrain 写入裸事实        [复用 update_engram_with_texts]
+  └─ 3) (--memorize_distill) Phase 2 自蒸馏
+        ├─ 解析或 LLM 生成 (q, a)：'问题：…\n答案：…' 直接抽取，否则模型出题
+        ├─ 采样阶段 (on-policy at collection time):
+        │     y_init    ~ π_θ(·|q)
+        │     reward    = naive_match | llm_judge
+        │     P_r       = rephrase / start over
+        │     y_revised ~ π_θ(·|q, y_init, P_r)
+        │     [可选] 自我修正未命中 a 时回退 y_revised := a   (--distill_fallback_gold)
+        └─ 训练阶段 (max_steps 步, round-robin):
+              KL( p_T(·|q, y_init, P_r, y_revised_<t)
+                  || p_S(·|q, y_revised_<t) )    on y_revised tokens
+              backward → 仅 engram 参数更新
+```
+
+### 3) 启动示例
+
+```bash
+cd memoryLLM/src/scripts
+python srt_engram_qwen.py \
+  --model_name_or_path /path/to/Qwen3-0.6B \
+  --tokenizer_path     /path/to/Qwen3-0.6B \
+  --engram_weight_path /path/to/engram.safetensors \
+  --memorize_distill --distill_steps 200 --distill_temperature 1.5 \
+  --distill_fallback_gold \
+  --enable_surprise_lr --enable_context_switch --enable_replay \
+  --auto_save_on_memorize
+```
+
+交互内 `/memorize`、`/correct`、`/verify` 可任意混用：
+
+```text
+用户: /memorize OpenClaw 是一个开源 AI Agent 框架，支持工具调用。
+[Phase 1-cp] continue-pretrain on 2 条原子事实
+[memorize 1/2] (q, a) → q: OpenClaw 属于哪一类项目？
+[distill 1/2] reward = INCORRECT
+[distill 1/2] y_revised: OpenClaw 是一个开源 AI Agent 框架
+[Phase 2] step=200/200 kl=0.42 ...
+增量记忆完成。
+
+用户: OpenClaw 支持什么？
+助手: 我不太确定 ...
+用户: /correct OpenClaw 主要支持工具调用与多 Agent 协作。
+[SRT] reward = INCORRECT
+[SRT] target: OpenClaw 主要支持工具调用与多 Agent 协作。
+SRT 修正完成。
+```
+
+### 4) Phase 2 / SRT 专用参数
+
+```text
+# /memorize 路径
+--memorize_distill                   /memorize 触发 Phase 2 自蒸馏
+--memorize_skip_continue_pretrain    跳过裸事实 continue-pretrain，纯走蒸馏
+--distill_steps N                    Phase 2 训练步数（0 = 沿用 --steps）
+--distill_temperature T              KL 温度（>1 软化分布）
+--distill_fallback_gold              incorrect 自我修正未命中时用 gold 替换 y_revised
+
+# /correct + /verify 路径
+--judge {naive, llm}                 reward 判定方式
+--no_self_revise                     incorrect 路径直接用 gold，不让模型自我修正
+--max_revise_attempts N              SRT incorrect 路径自我修正最多尝试次数
+--rephrase_on_correct                /verify 正确时也做 rephrase 风格 SRT
+--skip_generation_loss               Phase 1 只训练 L_revision，不训练 L_generation
+```
+
+### 5) 设计取舍 & TODO
+
+- **共享参数 live teacher**：Phase 2 的 teacher / student 共享 engram 参数，teacher forward 用 `no_grad`；论文中 round 内 teacher 是固定的，但在线场景 step 数小（通常 100~500），漂移量可控；如要严格对齐，可在进入 Phase 2 时 deep-copy engram state，teacher forward 时临时 swap。**(TODO)**
+- **on-policy 一次采集**：sampling 阶段为每个 (q, a) 采一次 `(y_init, y_revised)`，训练阶段重复使用；论文里也是 round 内固定数据，仅在 round 之间重新采样。
+- **Iterative self-evolution / teacher 同步**：单 round 不做 teacher 同步；多 round 训练目前需要再次触发 `/memorize`。**(TODO)**
+- **Reward 来源扩展**：当前 `naive_match` / `llm_judge` 为内置 reward；未来可接入工具执行结果（`(state, action, outcome)`）作为更强信号，复用同一套 Phase 2 蒸馏管线。
 
 ## 正在进行中（多模态 Engram：Region × Text N-gram 对齐）
 
