@@ -1,13 +1,30 @@
-./.idea
-
 # Python
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.pytest_cache/
 
 # System
 .DS_Store
 
+# IDE / editor state
+.idea/
+.trae/
+.vscode/
 
 # Logs
 logs/
 *.log
+src/trainer/swanlog/
+
+# Runtime memory ledgers
+memory_store*.jsonl
+
+# Local model artifacts and generated checkpoints
+checkpoints/*.bin
+checkpoints/*.ckpt
+checkpoints/*.pth
+checkpoints/*.pt
+checkpoints/*.safetensors
+checkpoints/*/

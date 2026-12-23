@@ -22,20 +22,25 @@
 
 ```text
 memoryLLM/
-├─ checkpoints/                    # 示例权重/检查点
+├─ checkpoints/                    # 本地权重/检查点目录（发布时不提交大文件）
 ├─ docs/                           # 方法文档与论文草稿（中英文）
 ├─ src/
 │  ├─ dataset/                     # 数据集加载逻辑
+│  ├─ memory/                      # 在线记忆账本、冲突检测与 replay 选择
 │  ├─ model/                       # Engram 相关模型实现
 │  ├─ scripts/
 │  │  ├─ infer_engram_qwen.py      # 推理 + 在线记忆主入口
 │  │  └─ srt_engram_qwen.py        # 进阶入口：SRT (/correct, /verify) + SD-Zero Phase 2 (/memorize)
 │  └─ trainer/
-│     ├─ train_biomedical.py       # 训练脚本（DeepSpeed）
-│     └─ train_biomedical.sh       # 训练命令示例
+│     ├─ train_engram_qwen.py      # 文本 Engram 训练脚本（DeepSpeed）
+│     ├─ train_engram_qwen.sh      # 文本训练命令示例
+│     └─ train_engram_qwen_vl.py   # 多模态 Engram 训练脚本
+├─ tests/                          # 轻量单元测试
 ├─ requirements.txt
-└─ README_CN.md
+└─ README.md
 ```
+
+> 模型权重、训练输出和本地 checkpoint 默认不纳入版本控制；如需复现实验，请按「快速开始」准备本地模型、数据和可选 Engram checkpoint。
 
 
 ## 快速开始
@@ -109,6 +114,33 @@ python infer_engram_qwen.py \
 - `--enable_context_switch`：启用上下文切换检测
 - `--enable_replay`：启用 Surprise 触发回放
 ```
+
+在线记忆治理参数：
+
+`infer_engram_qwen.py` 的 `/memorize` 默认走事务式写入：
+
+```text
+拆分事实 -> 写入前 probe -> Engram 更新(+ replay) -> 写入后 probe
+       -> 达到阈值则 commit 到 memory_store.jsonl
+       -> 未达阈值则 rollback Engram，并把事实标记为 failed_probe
+```
+
+常用参数：
+
+```text
+--memory_store_path memory_store.jsonl        显式记忆账本(JSONL)
+--disable_memory_eval                        关闭写入前后 probe；关闭后会直接提交
+--memory_commit_threshold 0.5                写入后 probe 通过率阈值
+--memory_probe_score_threshold 0.35          单个 probe 的字符串命中阈值
+--no_memory_rollback_on_fail                 probe 不达标时也不回滚 Engram
+--memory_replay_recent_k 4                   replay 最近 active facts
+--memory_replay_conflict_k 4                 replay 同 subject 冲突 facts
+--memory_replay_failed_k 2                   replay 历史 failed_probe facts
+--no_memory_deprecate_conflicts              新事实提交后不自动废弃旧冲突事实
+```
+
+显式账本中的记录包含 `fact / subject / status / probes / expected / eval / conflict_ids`。
+当新事实提交成功且与旧 active fact 同 subject 冲突时，旧记录默认标记为 `deprecated`，后续 replay 只抽 active/failed 记录。
 
 > 进阶入口：`srt_engram_qwen.py` 在 `infer_engram_qwen.py` 之上新增 `/correct` / `/verify` 主动反馈通道，并把 `/memorize` 升级为 SD-Zero Phase 2 自蒸馏路径。详见下文「反馈驱动学习：SRT + SD-Zero」。
 

@@ -12,6 +12,14 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from model.engram import EngramConfig
 from model.engram_qwen import EngramQwenForCausalLM, set_skip_engram, set_memory_update_enabled
+from memory.online_memory import (
+    ACTIVE_STATUS,
+    FAILED_PROBE_STATUS,
+    MemoryStore,
+    build_default_probes,
+    extract_subject,
+    normalize_text,
+)
 
 
 def parse_int_list(value):
@@ -177,6 +185,19 @@ def get_engram_state_dict(model):
     }
 
 
+def snapshot_engram_state(model):
+    state_dict = model.state_dict()
+    return {
+        k: v.detach().cpu().clone()
+        for k, v in state_dict.items()
+        if "engram" in k
+    }
+
+
+def restore_engram_state(model, snapshot):
+    model.load_state_dict(snapshot, strict=False)
+
+
 def save_engram_weights(model, save_path):
     parent_dir = os.path.dirname(save_path)
     if parent_dir:
@@ -191,6 +212,67 @@ def prepare_trainable_engram_params(model):
     if len(trainable_params) == 0:
         raise RuntimeError("未找到可训练的 engram 参数。")
     return trainable_params
+
+
+def load_engram_weights(model, weight_path, device):
+    if not os.path.exists(weight_path):
+        raise FileNotFoundError(f"engram 权重文件不存在: {weight_path}")
+
+    if os.path.isdir(weight_path):
+        safetensors_index = os.path.join(weight_path, "model.safetensors.index.json")
+        pytorch_index = os.path.join(weight_path, "pytorch_model.bin.index.json")
+        safetensors_file = os.path.join(weight_path, "model.safetensors")
+        pytorch_file = os.path.join(weight_path, "pytorch_model.bin")
+
+        if os.path.exists(safetensors_index) or os.path.exists(pytorch_index):
+            try:
+                from transformers.modeling_utils import load_sharded_checkpoint
+            except Exception as e:
+                raise RuntimeError(
+                    "检测到分片 checkpoint 目录，但当前 transformers 不支持 load_sharded_checkpoint。"
+                ) from e
+
+            missing, unexpected = load_sharded_checkpoint(model, weight_path, strict=False)
+            return missing, unexpected, weight_path
+
+        if os.path.exists(safetensors_file):
+            weight_path = safetensors_file
+        elif os.path.exists(pytorch_file):
+            weight_path = pytorch_file
+        else:
+            raise FileNotFoundError(
+                "engram 权重目录中未找到可加载的 checkpoint。"
+                "期望存在 model.safetensors.index.json、pytorch_model.bin.index.json、"
+                "model.safetensors 或 pytorch_model.bin。"
+            )
+
+    if weight_path.endswith(".index.json"):
+        try:
+            from transformers.modeling_utils import load_sharded_checkpoint
+        except Exception as e:
+            raise RuntimeError(
+                "检测到分片 checkpoint 索引文件，但当前 transformers 不支持 load_sharded_checkpoint。"
+            ) from e
+
+        checkpoint_dir = os.path.dirname(weight_path) or "."
+        missing, unexpected = load_sharded_checkpoint(model, checkpoint_dir, strict=False)
+        return missing, unexpected, weight_path
+
+    if weight_path.endswith(".safetensors"):
+        try:
+            from safetensors.torch import load_file
+        except Exception as e:
+            raise RuntimeError(
+                "检测到 .safetensors 权重，但未安装/不可用 safetensors。"
+                "请先安装: pip install safetensors"
+            ) from e
+        state_dict = load_file(weight_path, device=device)
+    else:
+        raw = torch.load(weight_path, map_location=device, weights_only=False)
+        state_dict = raw.get("model", raw) if isinstance(raw, dict) else raw
+
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    return missing, unexpected, weight_path
 
 
 def load_model_and_tokenizer(args, device):
@@ -216,26 +298,8 @@ def load_model_and_tokenizer(args, device):
     ).to(device)
 
     if args.engram_weight_path:
-        if not os.path.exists(args.engram_weight_path):
-            raise FileNotFoundError(f"engram 权重文件不存在: {args.engram_weight_path}")
-
-        weight_path = args.engram_weight_path
-        # Support both PyTorch .pth and .safetensors checkpoints
-        if weight_path.endswith(".safetensors"):
-            try:
-                from safetensors.torch import load_file
-            except Exception as e:
-                raise RuntimeError(
-                    "检测到 .safetensors 权重，但未安装/不可用 safetensors。"
-                    "请先安装: pip install safetensors"
-                ) from e
-            state_dict = load_file(weight_path, device=device)
-        else:
-            raw = torch.load(weight_path, map_location=device, weights_only=False)
-            state_dict = raw.get("model", raw) if isinstance(raw, dict) else raw
-
-        missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        print(f"已加载 engram 权重: {weight_path}")
+        missing, unexpected, loaded_from = load_engram_weights(model, args.engram_weight_path, device)
+        print(f"已加载 engram 权重: {loaded_from}")
         print(f"missing_keys={len(missing)}, unexpected_keys={len(unexpected)}")
         print(f"all missing_keys=: {missing}")
 
@@ -412,6 +476,212 @@ def _clear_optimizer_momentum(optimizer: torch.optim.Optimizer):
                 st["step"] = 0
 
 
+def _compact_for_match(text: str) -> str:
+    return "".join(ch for ch in normalize_text(text) if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+
+
+def _probe_score(answer: str, expected: str) -> float:
+    answer_key = _compact_for_match(answer)
+    expected_key = _compact_for_match(expected)
+    if not expected_key:
+        return 0.0
+    if expected_key in answer_key:
+        return 1.0
+    answer_chars = set(answer_key)
+    expected_chars = set(expected_key)
+    if not answer_chars or not expected_chars:
+        return 0.0
+    return len(answer_chars & expected_chars) / max(len(expected_chars), 1)
+
+
+def run_memory_probe_eval(model, tokenizer, device, args, records, *, phase: str):
+    if not records:
+        return {"phase": phase, "total": 0, "passed": 0, "pass_rate": 1.0, "items": []}
+
+    items = []
+    passed = 0
+    total = 0
+    prev_max_new_tokens = args.max_new_tokens
+    try:
+        args.max_new_tokens = min(args.max_new_tokens, args.memory_eval_max_new_tokens)
+        for record in records:
+            expected = record.get("expected") or record.get("fact", "")
+            probes = record.get("probes") or build_default_probes(record.get("fact", ""))[0]
+            for probe in probes[: args.memory_probe_max]:
+                answer = generate_answer(
+                    model,
+                    tokenizer,
+                    device,
+                    args,
+                    [{"role": "user", "content": probe}],
+                )
+                score = _probe_score(answer, expected)
+                ok = score >= args.memory_probe_score_threshold
+                passed += 1 if ok else 0
+                total += 1
+                items.append(
+                    {
+                        "fact_id": record.get("id"),
+                        "question": probe,
+                        "expected": expected,
+                        "answer": answer,
+                        "score": score,
+                        "passed": ok,
+                    }
+                )
+    finally:
+        args.max_new_tokens = prev_max_new_tokens
+
+    pass_rate = passed / max(total, 1)
+    return {
+        "phase": phase,
+        "total": total,
+        "passed": passed,
+        "pass_rate": pass_rate,
+        "items": items,
+    }
+
+
+def _print_probe_summary(prefix: str, result: dict):
+    print(
+        "{} probes: passed={}/{} pass_rate={:.2f}".format(
+            prefix,
+            int(result.get("passed", 0)),
+            int(result.get("total", 0)),
+            float(result.get("pass_rate", 0.0)),
+        )
+    )
+
+
+def _build_memory_records(store: MemoryStore, facts, args):
+    records = []
+    all_conflicts = []
+    for fact in facts:
+        probes, expected = build_default_probes(fact, max_probes=args.memory_probe_max)
+        conflicts = store.find_conflicts(fact)
+        all_conflicts.extend(conflicts)
+        records.append(
+            store.build_record(
+                fact,
+                source=args.memory_source,
+                confidence=args.memory_confidence,
+                probes=probes,
+                expected=expected,
+                conflicts=conflicts,
+            )
+        )
+        if conflicts:
+            print(
+                "[memory] conflict candidate: subject={} existing={}".format(
+                    extract_subject(fact),
+                    len(conflicts),
+                )
+            )
+    return records, all_conflicts
+
+
+def _build_training_samples(tokenizer, facts, max_input_tokens, device):
+    return [
+        build_continue_pretrain_inputs(tokenizer, fact, max_input_tokens, device)
+        for fact in facts
+    ]
+
+
+def run_memory_transaction(model, tokenizer, device, args, trainable_params, facts):
+    facts = [f.strip() for f in facts if isinstance(f, str) and f.strip()]
+    if not facts:
+        print("未提取到可训练的知识点，跳过。\n")
+        return model, False
+
+    store = MemoryStore(args.memory_store_path)
+    records, _ = _build_memory_records(store, facts, args)
+    subjects = [r.get("subject") for r in records]
+    replay_facts = store.select_replay_facts(
+        subjects=subjects,
+        recent_k=args.memory_replay_recent_k,
+        conflict_k=args.memory_replay_conflict_k,
+        failed_k=args.memory_replay_failed_k,
+    )
+
+    train_facts = facts + replay_facts
+    if replay_facts:
+        print(f"[memory] replay facts: {len(replay_facts)}")
+
+    pre_eval = {"pass_rate": 0.0, "total": 0, "passed": 0, "items": []}
+    if not args.disable_memory_eval:
+        pre_eval = run_memory_probe_eval(model, tokenizer, device, args, records, phase="pre")
+        _print_probe_summary("[memory] pre", pre_eval)
+
+    snapshot = (
+        snapshot_engram_state(model)
+        if args.memory_rollback_on_fail and not args.disable_memory_eval
+        else None
+    )
+    samples = _build_training_samples(tokenizer, train_facts, args.max_input_tokens, device)
+    model = update_engram_with_texts(
+        model,
+        samples,
+        device,
+        args,
+        trainable_params,
+        raw_texts=train_facts,
+    )
+
+    post_eval = {"pass_rate": 1.0, "total": 0, "passed": 0, "items": []}
+    if not args.disable_memory_eval:
+        post_eval = run_memory_probe_eval(model, tokenizer, device, args, records, phase="post")
+        _print_probe_summary("[memory] post", post_eval)
+
+    passed = args.disable_memory_eval or post_eval["pass_rate"] >= args.memory_commit_threshold
+    if not passed and snapshot is not None:
+        restore_engram_state(model, snapshot)
+        model.eval()
+        print(
+            "[memory] rollback: post pass_rate {:.2f} < threshold {:.2f}".format(
+                post_eval["pass_rate"],
+                args.memory_commit_threshold,
+            )
+        )
+
+    status = ACTIVE_STATUS if passed else FAILED_PROBE_STATUS
+    eval_result = {"pre": pre_eval, "post": post_eval, "committed": passed}
+    committed_records = []
+    for record in records:
+        conflicts = store.find_conflicts(record["fact"])
+        committed_records.append(
+            store.add_fact(
+                record["fact"],
+                source=record.get("source", args.memory_source),
+                confidence=record.get("confidence", args.memory_confidence),
+                status=status,
+                probes=record.get("probes"),
+                expected=record.get("expected"),
+                conflicts=conflicts,
+                eval_result=eval_result,
+            )
+        )
+
+    if passed and args.memory_deprecate_conflicts:
+        conflict_ids = []
+        committed_ids = {r.get("id") for r in committed_records}
+        for record in committed_records:
+            conflict_ids.extend(
+                rid for rid in record.get("conflict_ids", [])
+                if rid and rid not in committed_ids
+            )
+        changed = store.deprecate_records(conflict_ids, reason="replaced_by_new_memory")
+        if changed:
+            print(f"[memory] deprecated conflicting records: {changed}")
+
+    if passed and args.auto_save_on_memorize:
+        save_path = args.engram_weight_path if args.engram_weight_path else args.save_name
+        save_engram_weights(model, save_path)
+        print(f"已保存 engram 权重到: {save_path}")
+
+    print("[memory] transaction {}".format("committed" if passed else "failed"))
+    return model, passed
+
+
 def update_engram_with_texts(model, samples, device, args, trainable_params, *, raw_texts=None):
     """Update Engram with (potentially) continual samples, with Surprise-driven scheduling.
 
@@ -438,203 +708,203 @@ def update_engram_with_texts(model, samples, device, args, trainable_params, *, 
     except Exception:
         prev_mem_write = False
     model.train()
+    try:
+        dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
+        autocast_ctx = nullcontext() if "cuda" not in device else torch.cuda.amp.autocast(dtype=dtype)
+        scaler = torch.cuda.amp.GradScaler(enabled=("cuda" in device and args.dtype == "float16"))
 
-    dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
-    autocast_ctx = nullcontext() if "cuda" not in device else torch.cuda.amp.autocast(dtype=dtype)
-    scaler = torch.cuda.amp.GradScaler(enabled=("cuda" in device and args.dtype == "float16"))
+        # Optimizer with explicit weight decay so we can bump it on context switches
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=args.learning_rate,
+            weight_decay=args.weight_decay,
+            betas=(args.adam_beta1, args.adam_beta2),
+        )
 
-    # Optimizer with explicit weight decay so we can bump it on context switches
-    optimizer = torch.optim.AdamW(
-        trainable_params,
-        lr=args.learning_rate,
-        weight_decay=args.weight_decay,
-        betas=(args.adam_beta1, args.adam_beta2),
-    )
+        # Replay buffer stores pre-built samples to avoid re-tokenization
+        replay_buf = deque(maxlen=args.replay_buffer_size)
 
-    # Replay buffer stores pre-built samples to avoid re-tokenization
-    replay_buf = deque(maxlen=args.replay_buffer_size)
+        # Surprise EMA baseline for ratio-based triggers
+        surprise_ema = None
 
-    # Surprise EMA baseline for ratio-based triggers
-    surprise_ema = None
+        # Context signature state
+        last_ctx_sig = None
+        ctx_decay_steps_left = 0
 
-    # Context signature state
-    last_ctx_sig = None
-    ctx_decay_steps_left = 0
-
-    # Auto-stop / early stopping
-    # IMPORTANT: when --auto_stop is enabled and --max_steps is not provided,
-    # we should NOT silently fall back to --steps (which is often left at default=500).
-    # Use a generous default cap to avoid premature stop.
-    if args.max_steps is not None:
-        max_steps = int(args.max_steps)
-    else:
-        max_steps = int(args.auto_stop_default_max_steps) if bool(args.auto_stop) else int(max(args.steps, 1))
-    min_steps = int(args.min_steps)
-    patience = int(args.stop_patience)
-    no_improve = 0
-
-    # We'll keep a running EMA of loss for stability.
-    loss_ema = None
-
-    # If user didn't enable auto-stop, behave like fixed-step training.
-    auto_stop = bool(args.auto_stop)
-
-    # For cosine schedule we need a horizon; when auto_stop, we use max_steps as horizon.
-    total_steps = max_steps
-
-    step = 0
-    while step < max_steps:
-        # Base cosine LR schedule (existing)
-        base_lr = get_lr(step + 1, total_steps, args.learning_rate)
-
-        # Choose current sample (round-robin) + optional raw text for ctx signature
-        idx = step % len(samples)
-        input_ids, attention_mask, labels = samples[idx]
-        raw = None
-        if isinstance(raw_texts, list) and idx < len(raw_texts):
-            raw = raw_texts[idx]
-
-        # ---- B) context switch detection (cheap, before update) ----
-        if args.enable_context_switch and raw is not None:
-            cur_sig = _token_set_for_ctx(raw, args._tokenizer_for_ctx)
-            if last_ctx_sig is not None:
-                sim = _jaccard(last_ctx_sig, cur_sig)
-                if sim < args.ctx_switch_sim_threshold:
-                    # Topic switched: reset momentum & temporarily bump weight decay
-                    if args.ctx_reset_momentum:
-                        _clear_optimizer_momentum(optimizer)
-                    ctx_decay_steps_left = args.ctx_weight_decay_steps
-            last_ctx_sig = cur_sig
-
-        # Determine temporary weight decay
-        if ctx_decay_steps_left > 0:
-            wd = args.ctx_weight_decay
-            ctx_decay_steps_left -= 1
+        # Auto-stop / early stopping
+        # IMPORTANT: when --auto_stop is enabled and --max_steps is not provided,
+        # we should NOT silently fall back to --steps (which is often left at default=500).
+        # Use a generous default cap to avoid premature stop.
+        if args.max_steps is not None:
+            max_steps = int(args.max_steps)
         else:
-            wd = args.weight_decay
-        for pg in optimizer.param_groups:
-            pg["weight_decay"] = wd
+            max_steps = int(args.auto_stop_default_max_steps) if bool(args.auto_stop) else int(max(args.steps, 1))
+        min_steps = int(args.min_steps)
+        patience = int(args.stop_patience)
+        no_improve = 0
 
-        # ---- A) main update with Surprise-driven LR scaling ----
-        optimizer.zero_grad(set_to_none=True)
-        with autocast_ctx:
-            outputs = model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                labels=labels,
-                use_cache=False,
-            )
-            loss = outputs.loss
+        # We'll keep a running EMA of loss for stability.
+        loss_ema = None
 
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
+        # If user didn't enable auto-stop, behave like fixed-step training.
+        auto_stop = bool(args.auto_stop)
 
-        # Surprise proxy before clipping
-        s = _grad_norm(trainable_params)
-        if surprise_ema is None:
-            surprise_ema = s
-        else:
-            surprise_ema = args.surprise_ema_beta * surprise_ema + (1.0 - args.surprise_ema_beta) * s
+        # For cosine schedule we need a horizon; when auto_stop, we use max_steps as horizon.
+        total_steps = max_steps
 
-        ratio = s / max(surprise_ema, 1e-12)
-        # LR multiplier: smooth, clamped
-        lr_mult = min(args.surprise_lr_mult_max, max(args.surprise_lr_mult_min, ratio ** args.surprise_lr_power))
-        lr = base_lr * (lr_mult if args.enable_surprise_lr else 1.0)
-        for pg in optimizer.param_groups:
-            pg["lr"] = lr
+        step = 0
+        while step < max_steps:
+            # Base cosine LR schedule (existing)
+            base_lr = get_lr(step + 1, total_steps, args.learning_rate)
 
-        # Now clip and step
-        torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
-        scaler.step(optimizer)
-        scaler.update()
+            # Choose current sample (round-robin) + optional raw text for ctx signature
+            idx = step % len(samples)
+            input_ids, attention_mask, labels = samples[idx]
+            raw = None
+            if isinstance(raw_texts, list) and idx < len(raw_texts):
+                raw = raw_texts[idx]
 
-        # Add to replay buffer after a successful step
-        if args.enable_replay:
-            replay_buf.append((input_ids, attention_mask, labels))
+            # ---- B) context switch detection (cheap, before update) ----
+            if args.enable_context_switch and raw is not None:
+                cur_sig = _token_set_for_ctx(raw, args._tokenizer_for_ctx)
+                if last_ctx_sig is not None:
+                    sim = _jaccard(last_ctx_sig, cur_sig)
+                    if sim < args.ctx_switch_sim_threshold:
+                        # Topic switched: reset momentum & temporarily bump weight decay
+                        if args.ctx_reset_momentum:
+                            _clear_optimizer_momentum(optimizer)
+                        ctx_decay_steps_left = args.ctx_weight_decay_steps
+                last_ctx_sig = cur_sig
 
-        # ---- C) Surprise-triggered replay (extra small steps) ----
-        replay_triggered = False
-        if args.enable_replay and len(replay_buf) >= args.replay_min_size:
-            # Trigger if ratio exceeds threshold (or absolute s threshold if provided)
-            if ratio >= args.replay_surprise_ratio or (args.replay_surprise_abs > 0 and s >= args.replay_surprise_abs):
-                replay_triggered = True
-                for _ in range(args.replay_k):
-                    r_input_ids, r_attention_mask, r_labels = random.choice(tuple(replay_buf))
-                    optimizer.zero_grad(set_to_none=True)
-                    with autocast_ctx:
-                        r_out = model(
-                            input_ids=r_input_ids,
-                            attention_mask=r_attention_mask,
-                            labels=r_labels,
-                            use_cache=False,
-                        )
-                        r_loss = r_out.loss
-                    scaler.scale(r_loss).backward()
-                    scaler.unscale_(optimizer)
-                    # replay uses smaller lr to reduce drift
-                    for pg in optimizer.param_groups:
-                        pg["lr"] = lr * args.replay_lr_mult
-                    torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
-                    scaler.step(optimizer)
-                    scaler.update()
-
-        # Update loss EMA & check stop conditions
-        cur_loss = float(loss.item())
-        if loss_ema is None:
-            loss_ema = cur_loss
-        else:
-            loss_ema = args.loss_ema_beta * loss_ema + (1.0 - args.loss_ema_beta) * cur_loss
-
-        stop_reason = None
-        if auto_stop and (step + 1) >= min_steps:
-            # Condition 1: loss low enough
-            if args.stop_loss > 0 and loss_ema <= args.stop_loss:
-                stop_reason = f"loss_ema<=stop_loss ({loss_ema:.6f}<={args.stop_loss})"
-            # Condition 2: surprise ratio low enough (meaning grads are calm)
-            if stop_reason is None and args.stop_surprise_ratio > 0 and ratio <= args.stop_surprise_ratio:
-                no_improve += 1
-                if no_improve >= patience:
-                    stop_reason = (
-                        f"ratio<=stop_surprise_ratio for {patience} steps "
-                        f"(ratio={ratio:.3f}, thr={args.stop_surprise_ratio})"
-                    )
+            # Determine temporary weight decay
+            if ctx_decay_steps_left > 0:
+                wd = args.ctx_weight_decay
+                ctx_decay_steps_left -= 1
             else:
-                # reset patience counter if ratio not low (or loss stop already triggered)
-                no_improve = 0
+                wd = args.weight_decay
+            for pg in optimizer.param_groups:
+                pg["weight_decay"] = wd
 
-        if (step + 1) % args.log_interval == 0 or step == max_steps - 1 or (stop_reason is not None):
-            print(
-                "step={}/{} loss={:.6f} loss_ema={:.6f} base_lr={:.3e} lr={:.3e} lr_mult={:.3f} "
-                "wd={:.3e} surprise={:.3e} ema={:.3e} ratio={:.3f} replay={}{}".format(
-                    step + 1,
-                    max_steps,
-                    cur_loss,
-                    float(loss_ema),
-                    float(base_lr),
-                    float(lr),
-                    float(lr_mult),
-                    float(wd),
-                    float(s),
-                    float(surprise_ema),
-                    float(ratio),
-                    "Y" if replay_triggered else "N",
-                    f" STOP[{stop_reason}]" if stop_reason else "",
+            # ---- A) main update with Surprise-driven LR scaling ----
+            optimizer.zero_grad(set_to_none=True)
+            with autocast_ctx:
+                outputs = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                    use_cache=False,
                 )
-            )
+                loss = outputs.loss
 
-        if stop_reason is not None:
-            break
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
 
-        step += 1
+            # Surprise proxy before clipping
+            s = _grad_norm(trainable_params)
+            if surprise_ema is None:
+                surprise_ema = s
+            else:
+                surprise_ema = args.surprise_ema_beta * surprise_ema + (1.0 - args.surprise_ema_beta) * s
 
-    model.eval()
-    # Disable dynamic-memory writes after memorize finishes.
-    if prev_mem_write:
-        try:
-            set_memory_update_enabled(False)
-        except Exception:
-            pass
-    set_skip_engram(prev_skip_flag)
+            ratio = s / max(surprise_ema, 1e-12)
+            # LR multiplier: smooth, clamped
+            lr_mult = min(args.surprise_lr_mult_max, max(args.surprise_lr_mult_min, ratio ** args.surprise_lr_power))
+            lr = base_lr * (lr_mult if args.enable_surprise_lr else 1.0)
+            for pg in optimizer.param_groups:
+                pg["lr"] = lr
+
+            # Now clip and step
+            torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
+
+            # Add to replay buffer after a successful step
+            if args.enable_replay:
+                replay_buf.append((input_ids, attention_mask, labels))
+
+            # ---- C) Surprise-triggered replay (extra small steps) ----
+            replay_triggered = False
+            if args.enable_replay and len(replay_buf) >= args.replay_min_size:
+                # Trigger if ratio exceeds threshold (or absolute s threshold if provided)
+                if ratio >= args.replay_surprise_ratio or (args.replay_surprise_abs > 0 and s >= args.replay_surprise_abs):
+                    replay_triggered = True
+                    for _ in range(args.replay_k):
+                        r_input_ids, r_attention_mask, r_labels = random.choice(tuple(replay_buf))
+                        optimizer.zero_grad(set_to_none=True)
+                        with autocast_ctx:
+                            r_out = model(
+                                input_ids=r_input_ids,
+                                attention_mask=r_attention_mask,
+                                labels=r_labels,
+                                use_cache=False,
+                            )
+                            r_loss = r_out.loss
+                        scaler.scale(r_loss).backward()
+                        scaler.unscale_(optimizer)
+                        # replay uses smaller lr to reduce drift
+                        for pg in optimizer.param_groups:
+                            pg["lr"] = lr * args.replay_lr_mult
+                        torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
+                        scaler.step(optimizer)
+                        scaler.update()
+
+            # Update loss EMA & check stop conditions
+            cur_loss = float(loss.item())
+            if loss_ema is None:
+                loss_ema = cur_loss
+            else:
+                loss_ema = args.loss_ema_beta * loss_ema + (1.0 - args.loss_ema_beta) * cur_loss
+
+            stop_reason = None
+            if auto_stop and (step + 1) >= min_steps:
+                # Condition 1: loss low enough
+                if args.stop_loss > 0 and loss_ema <= args.stop_loss:
+                    stop_reason = f"loss_ema<=stop_loss ({loss_ema:.6f}<={args.stop_loss})"
+                # Condition 2: surprise ratio low enough (meaning grads are calm)
+                if stop_reason is None and args.stop_surprise_ratio > 0 and ratio <= args.stop_surprise_ratio:
+                    no_improve += 1
+                    if no_improve >= patience:
+                        stop_reason = (
+                            f"ratio<=stop_surprise_ratio for {patience} steps "
+                            f"(ratio={ratio:.3f}, thr={args.stop_surprise_ratio})"
+                        )
+                else:
+                    # reset patience counter if ratio not low (or loss stop already triggered)
+                    no_improve = 0
+
+            if (step + 1) % args.log_interval == 0 or step == max_steps - 1 or (stop_reason is not None):
+                print(
+                    "step={}/{} loss={:.6f} loss_ema={:.6f} base_lr={:.3e} lr={:.3e} lr_mult={:.3f} "
+                    "wd={:.3e} surprise={:.3e} ema={:.3e} ratio={:.3f} replay={}{}".format(
+                        step + 1,
+                        max_steps,
+                        cur_loss,
+                        float(loss_ema),
+                        float(base_lr),
+                        float(lr),
+                        float(lr_mult),
+                        float(wd),
+                        float(s),
+                        float(surprise_ema),
+                        float(ratio),
+                        "Y" if replay_triggered else "N",
+                        f" STOP[{stop_reason}]" if stop_reason else "",
+                    )
+                )
+
+            if stop_reason is not None:
+                break
+
+            step += 1
+    finally:
+        model.eval()
+        # Disable dynamic-memory writes after memorize finishes.
+        if prev_mem_write:
+            try:
+                set_memory_update_enabled(False)
+            except Exception:
+                pass
+        set_skip_engram(prev_skip_flag)
     return model
 
 
@@ -652,6 +922,10 @@ def generate_answer(model, tokenizer, device, args, messages):
         "max_new_tokens": args.max_new_tokens,
         "pad_token_id": tokenizer.pad_token_id,
         "eos_token_id": tokenizer.eos_token_id,
+        # Engram hashing depends on the full token sequence. Disable KV cache so
+        # every decode step still sees complete `input_ids` instead of only the
+        # latest token.
+        "use_cache": False,
         # "repetition_penalty": args.repetition_penalty,
     }
     if args.temperature > 0:
@@ -663,7 +937,7 @@ def generate_answer(model, tokenizer, device, args, messages):
             }
         )
     else:
-        generation_kwargs.update({"do_sample": False})
+        generation_kwargs.update({"do_sample": False, "temperature": None, "top_p": None, "top_k": None})
 
     with torch.no_grad():
         output_ids = model.generate(**generation_kwargs)
@@ -674,14 +948,14 @@ def generate_answer(model, tokenizer, device, args, messages):
 
 def main():
     parser = argparse.ArgumentParser(description="EngramQwen 交互脚本（推理 + /memorize 增量知识更新）")
-    parser.add_argument("--model_name_or_path", type=str, default="/app/weights/Qwen3-0.6B")
-    parser.add_argument("--tokenizer_path", type=str, default="/app/weights/Qwen3-0.6B")
-    parser.add_argument("--engram_weight_path", type=str, default="/app/memoryLLM/checkpoints/Apr06_16-05-09/checkpoint-118645/model.safetensors")
+    parser.add_argument("--model_name_or_path", type=str, default="/app/weights/Qwen3-4B")
+    parser.add_argument("--tokenizer_path", type=str, default="/app/weights/Qwen3-4B")
+    parser.add_argument("--engram_weight_path", type=str, default="/app/memoryLLM/checkpoints/qwen4b_engram")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--dtype", type=str, default="bfloat16", choices=["float16", "bfloat16"])
     parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["eager", "sdpa", "flash_attention_2"])
     parser.add_argument("--engram_vocab_size", type=str, default="20000,2000")
-    parser.add_argument("--engram_layer_ids", type=str, default="1,3,5,7,9")
+    parser.add_argument("--engram_layer_ids", type=str, default="0,1,3,5,7,9,11,13")
     parser.add_argument("--n_head_per_ngram", type=int, default=2)
     parser.add_argument("--skip_engram", action="store_true", help="若设置则跳过 engram 注入")
     parser.add_argument("--system_prompt", type=str, default="")
@@ -694,6 +968,22 @@ def main():
     # parser.add_argument("--repetition_penalty", type=float, default=1.05)
     parser.add_argument("--memorize_text", type=str, default="")
     parser.add_argument("--memorize_file", type=str, default="memorize_file.txt")
+    # Explicit memory governance
+    parser.add_argument("--memory_store_path", type=str, default="memory_store.jsonl")
+    parser.add_argument("--memory_source", type=str, default="interactive")
+    parser.add_argument("--memory_confidence", type=float, default=1.0)
+    parser.add_argument("--disable_memory_eval", action="store_true", help="关闭写入前后 probe 评估")
+    parser.add_argument("--memory_probe_max", type=int, default=2)
+    parser.add_argument("--memory_eval_max_new_tokens", type=int, default=128)
+    parser.add_argument("--memory_probe_score_threshold", type=float, default=0.35)
+    parser.add_argument("--memory_commit_threshold", type=float, default=0.5)
+    parser.add_argument("--memory_rollback_on_fail", action="store_true", default=True)
+    parser.add_argument("--no_memory_rollback_on_fail", dest="memory_rollback_on_fail", action="store_false")
+    parser.add_argument("--memory_replay_recent_k", type=int, default=4)
+    parser.add_argument("--memory_replay_conflict_k", type=int, default=4)
+    parser.add_argument("--memory_replay_failed_k", type=int, default=2)
+    parser.add_argument("--memory_deprecate_conflicts", action="store_true", default=True)
+    parser.add_argument("--no_memory_deprecate_conflicts", dest="memory_deprecate_conflicts", action="store_false")
     # Training control
     parser.add_argument("--steps", type=int, default=500, help="固定训练步数（当未启用 --auto_stop 时使用）")
     parser.add_argument("--auto_stop", action="store_true", help="启用自停止：满足 loss/surprise 条件则提前结束")
@@ -758,22 +1048,14 @@ def main():
     startup_texts = load_memorize_texts(args)
     if len(startup_texts) > 0:
         print(f"启动时加载待记忆样本数: {len(startup_texts)}")
-        samples = [
-                build_continue_pretrain_inputs(tokenizer, p, args.max_input_tokens, device)
-                for p in startup_texts
-            ]
-        model = update_engram_with_texts(
+        model, _ = run_memory_transaction(
             model,
-            samples,
+            tokenizer,
             device,
             args,
             trainable_params,
-            raw_texts=startup_texts,
+            startup_texts,
         )
-        if args.auto_save_on_memorize:
-            save_path = args.engram_weight_path if args.engram_weight_path else args.save_name
-            save_engram_weights(model, save_path)
-            print(f"已保存 engram 权重到: {save_path}")
 
     if args.prompt:
         messages = build_messages(args.system_prompt, [], args.prompt)
@@ -805,24 +1087,15 @@ def main():
                 print("未提取到可训练的知识点，跳过。\n")
                 continue
 
-            samples = [
-                build_continue_pretrain_inputs(tokenizer, p, args.max_input_tokens, device)
-                for p in split_points
-            ]
-
-            model = update_engram_with_texts(
+            model, committed = run_memory_transaction(
                 model,
-                samples,
+                tokenizer,
                 device,
                 args,
                 trainable_params,
-                raw_texts=split_points,
+                split_points,
             )
-            if args.auto_save_on_memorize:
-                save_path = args.engram_weight_path if args.engram_weight_path else args.save_name
-                save_engram_weights(model, save_path)
-                print(f"已保存 engram 权重到: {save_path}")
-            print("增量记忆完成。\n")
+            print("增量记忆{}。\n".format("完成" if committed else "未提交"))
             continue
         messages = build_messages(args.system_prompt, history, query)
         answer = generate_answer(model, tokenizer, device, args, messages)

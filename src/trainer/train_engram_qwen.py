@@ -150,6 +150,41 @@ def safe_save_model_for_hf_trainer(
         trainer._save(output_dir, state_dict=state_dict)
 
 
+class EngramTrainer(Trainer):
+    """
+    Custom Trainer that ensures model weights are saved in HuggingFace format
+    (model.safetensors) when using DeepSpeed ZeRO-3, both during periodic
+    checkpoints and at the end of training.
+    """
+
+    def save_model(self, output_dir: Optional[str] = None, _internal_call: bool = False):
+        if output_dir is None:
+            output_dir = self.args.output_dir
+        os.makedirs(output_dir, exist_ok=True)
+
+        if not self.is_deepspeed_enabled:
+            super().save_model(output_dir, _internal_call=_internal_call)
+            return
+
+        # DeepSpeed ZeRO-3: all ranks must participate in gather, only rank 0 saves.
+        state_dict = None
+        if hasattr(self, 'accelerator') and hasattr(self.accelerator, 'get_state_dict'):
+            state_dict = self.accelerator.get_state_dict(self.deepspeed, unwrap=False)
+        elif hasattr(self, 'model_wrapped') and hasattr(self.model_wrapped, '_zero3_consolidated_16bit_state_dict'):
+            state_dict = self.model_wrapped._zero3_consolidated_16bit_state_dict()
+        else:
+            rank0_print(
+                "Warning: Could not gather ZeRO-3 weights. "
+                "Falling back to DeepSpeed checkpoint format."
+            )
+            self.model_wrapped.save_checkpoint(output_dir)
+            return
+
+        if self.args.should_save:
+            self._save(output_dir, state_dict=state_dict)
+            rank0_print(f"Model saved in HuggingFace format to {output_dir}")
+
+
 class EngramStepCallback(TrainerCallback):
     def on_step_begin(self, args, state, control, **kwargs):
         set_global_step(state.global_step)
@@ -423,7 +458,7 @@ def train():
     if swanlab_module is not None:
         callbacks.append(SwanLabCallback(swanlab_module))
 
-    trainer = Trainer(
+    trainer = EngramTrainer(
         model=model,
         tokenizer=tokenizer,
         args=training_args,
@@ -444,11 +479,14 @@ def train():
             trainer.train()
         trainer.save_state()
 
-        safe_save_model_for_hf_trainer(
-            trainer=trainer,
-            output_dir=training_args.output_dir,
-            bias=lora_args.lora_bias,
-        )
+        if training_args.use_lora:
+            safe_save_model_for_hf_trainer(
+                trainer=trainer,
+                output_dir=training_args.output_dir,
+                bias=lora_args.lora_bias,
+            )
+        else:
+            trainer.save_model(training_args.output_dir)
 
 
 if __name__ == "__main__":

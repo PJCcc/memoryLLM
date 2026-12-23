@@ -79,9 +79,11 @@ from infer_engram_qwen import (  # noqa: E402  reuse existing utilities
     get_lr,
     load_model_and_tokenizer,
     prepare_trainable_engram_params,
+    restore_engram_state,
     save_engram_weights,
     set_memory_update_enabled,
     set_skip_engram,
+    snapshot_engram_state,
     update_engram_with_texts,
     _split_memorize_payload,
 )
@@ -466,10 +468,12 @@ def _phase2_distill_loop(
         max_steps = max(int(args.distill_steps if args.distill_steps > 0 else args.steps), 1)
         T = float(args.distill_temperature)
         loss_ema: Optional[float] = None
+        teacher_snapshot = snapshot_engram_state(model) if args.fixed_teacher_snapshot else None
 
         print(
             f"[Phase 2] 开始 self-distillation: max_steps={max_steps}, T={T}, "
-            f"samples={len(distill_samples)}"
+            f"samples={len(distill_samples)}, "
+            f"teacher={'fixed_snapshot' if teacher_snapshot is not None else 'live'}"
         )
 
         for step in range(max_steps):
@@ -480,13 +484,28 @@ def _phase2_distill_loop(
 
             optimizer.zero_grad(set_to_none=True)
 
-            with torch.no_grad():
-                with autocast_ctx:
-                    teacher_out = model(
-                        input_ids=sample["teacher_input_ids"],
-                        attention_mask=sample["teacher_attention_mask"],
-                        use_cache=False,
-                    )
+            if teacher_snapshot is None:
+                with torch.no_grad():
+                    with autocast_ctx:
+                        teacher_logits = model(
+                            input_ids=sample["teacher_input_ids"],
+                            attention_mask=sample["teacher_attention_mask"],
+                            use_cache=False,
+                        ).logits.detach()
+            else:
+                student_snapshot = snapshot_engram_state(model)
+                try:
+                    restore_engram_state(model, teacher_snapshot)
+                    with torch.no_grad():
+                        with autocast_ctx:
+                            teacher_logits = model(
+                                input_ids=sample["teacher_input_ids"],
+                                attention_mask=sample["teacher_attention_mask"],
+                                use_cache=False,
+                            ).logits.detach()
+                finally:
+                    restore_engram_state(model, student_snapshot)
+
             with autocast_ctx:
                 student_out = model(
                     input_ids=sample["student_input_ids"],
@@ -501,13 +520,13 @@ def _phase2_distill_loop(
             n = min(
                 sample["teacher_y_len"],
                 sample["student_y_len"],
-                teacher_out.logits.shape[1] - t_start,
+                teacher_logits.shape[1] - t_start,
                 student_out.logits.shape[1] - s_start,
             )
             if n <= 0:
                 continue
 
-            teacher_y_logits = teacher_out.logits[0, t_start : t_start + n, :]
+            teacher_y_logits = teacher_logits[0, t_start : t_start + n, :]
             student_y_logits = student_out.logits[0, s_start : s_start + n, :]
             kl = _kl_distill_loss(teacher_y_logits, student_y_logits, T)
 
@@ -639,9 +658,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     # -------- 模型/加载 (与 infer_engram_qwen 一致) --------
-    parser.add_argument("--model_name_or_path", type=str, default="/app/weights/Qwen3-0.6B")
-    parser.add_argument("--tokenizer_path", type=str, default="/app/weights/Qwen3-0.6B")
-    parser.add_argument("--engram_weight_path", type=str, default="")
+    parser.add_argument("--model_name_or_path", type=str, default="/app/weights/Qwen3-4B")
+    parser.add_argument("--tokenizer_path", type=str, default="/app/weights/Qwen3-4B")
+    parser.add_argument("--engram_weight_path", type=str, default="/app/memoryLLM/checkpoints/qwen4b_engram")
     parser.add_argument(
         "--device",
         type=str,
@@ -655,7 +674,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["eager", "sdpa", "flash_attention_2"],
     )
     parser.add_argument("--engram_vocab_size", type=str, default="20000,2000")
-    parser.add_argument("--engram_layer_ids", type=str, default="1,3,5,7,9")
+    parser.add_argument("--engram_layer_ids", type=str, default="0,1,3,5,7,9,11,13")
     parser.add_argument("--n_head_per_ngram", type=int, default=2)
     parser.add_argument("--skip_engram", action="store_true")
 
@@ -762,6 +781,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="distill 温度 T (KL(p_T/T || p_S/T)); >1 软化分布",
+    )
+    parser.add_argument(
+        "--fixed_teacher_snapshot",
+        action="store_true",
+        help="Phase 2 训练前固定一份 Engram teacher snapshot，避免 live teacher 随 student 漂移",
     )
     parser.add_argument(
         "--distill_fallback_gold",
